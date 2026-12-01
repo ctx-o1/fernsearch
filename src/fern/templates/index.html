@@ -312,6 +312,73 @@
       }
     }
 
+    /* Scrollable search grid: full results with lazy loading in text/image search modes. */
+    html[data-layout="fixed-grid"][data-mode="text"],
+    html[data-layout="fixed-grid"][data-mode="image"]{
+      height:auto;min-height:100%;overflow-x:clip;overflow-y:auto
+    }
+    body[data-layout="fixed-grid"][data-mode="text"],
+    body[data-layout="fixed-grid"][data-mode="image"]{
+      height:auto;min-height:100%;overflow:visible
+    }
+    body[data-layout="fixed-grid"][data-mode="text"] main,
+    body[data-layout="fixed-grid"][data-mode="image"] main{
+      height:auto;min-height:calc(100dvh - 82px);overflow:visible
+    }
+    body[data-layout="fixed-grid"][data-mode="image"] .trail.visible{
+      position:static;padding-top:4px;padding-bottom:6px
+    }
+    body[data-layout="fixed-grid"][data-mode="text"] .gallery-wrap,
+    body[data-layout="fixed-grid"][data-mode="image"] .gallery-wrap{
+      height:auto;display:flex;flex-direction:column;align-items:center;
+      padding:28px clamp(16px,2vw,32px) 72px
+    }
+    body[data-layout="fixed-grid"][data-mode="text"] .gallery,
+    body[data-layout="fixed-grid"][data-mode="image"] .gallery{
+      height:auto;align-self:auto;
+      grid-template-columns:repeat(6,minmax(0,1fr));
+      grid-template-rows:none;grid-auto-rows:auto;
+      gap:clamp(14px,1.4vw,22px)
+    }
+    body[data-layout="fixed-grid"][data-mode="text"] .card,
+    body[data-layout="fixed-grid"][data-mode="image"] .card{
+      height:auto;grid-column:auto!important;grid-row:auto!important
+    }
+    body[data-layout="fixed-grid"][data-mode="text"] .card-media,
+    body[data-layout="fixed-grid"][data-mode="image"] .card-media{
+      height:auto;aspect-ratio:4/3
+    }
+    .sentry{width:100%;height:1px;flex:0 0 auto}
+    @media(max-width:800px){
+      body[data-layout="fixed-grid"][data-mode="text"] main,
+      body[data-layout="fixed-grid"][data-mode="image"] main{
+        min-height:calc(100dvh - 90px)
+      }
+      body[data-layout="fixed-grid"][data-mode="text"] .gallery-wrap,
+      body[data-layout="fixed-grid"][data-mode="image"] .gallery-wrap{
+        padding:20px 12px 56px
+      }
+      body[data-layout="fixed-grid"][data-mode="text"] .gallery,
+      body[data-layout="fixed-grid"][data-mode="image"] .gallery{
+        width:min(620px,92vw,100%);height:auto;
+        grid-template-columns:repeat(2,minmax(0,1fr));
+        grid-template-rows:none;grid-auto-rows:auto;
+        gap:14px 12px
+      }
+      body[data-layout="fixed-grid"][data-mode="text"] .card,
+      body[data-layout="fixed-grid"][data-mode="image"] .card{
+        height:auto
+      }
+      body[data-layout="fixed-grid"][data-mode="text"] .card-media,
+      body[data-layout="fixed-grid"][data-mode="image"] .card-media{
+        height:auto;aspect-ratio:4/3
+      }
+      body[data-mode="image"][data-layout="fixed-grid"] .card,
+      body[data-mode="image"][data-layout="fixed-grid"] .card.anchor{
+        grid-column:auto!important;grid-row:auto!important
+      }
+    }
+
     /* Embedding atlas: the archive's semantic geometry, using the active theme. */
     .canvas-field{position:relative;width:100%;height:100%;overflow:hidden;border-radius:2px;background:var(--atlas-bg);isolation:isolate}
     .canvas-field:before{content:"";position:absolute;z-index:-1;inset:0;pointer-events:none;background:linear-gradient(var(--atlas-grid) 1px,transparent 1px),linear-gradient(90deg,var(--atlas-grid) 1px,transparent 1px);background-size:48px 48px;mask-image:radial-gradient(circle at center,black,transparent 82%)}
@@ -338,13 +405,14 @@
     #layoutBtn:hover{background:transparent;color:var(--ink);text-decoration-line:underline;text-decoration-style:wavy;text-decoration-thickness:1px;text-underline-offset:5px;text-decoration-skip-ink:none}
     body[data-layout="field"] .gallery-wrap{display:block;padding:0}
     body[data-layout="field"] .gallery{display:none}
+    body[data-layout="field"] .sentry{display:none}
     body[data-layout="field"] .canvas-field{display:block}
     @media(max-width:800px){
       body[data-layout="field"] .gallery-wrap{padding:0}
       .field-zoom{right:10px;bottom:8px}
     }
 
-    html.locked{overflow:hidden}
+    html.locked,body.locked{overflow:hidden!important}
     .model-status{position:absolute;z-index:5;top:0;left:clamp(24px,3.5vw,56px);right:clamp(24px,3.5vw,56px);max-height:30px;overflow:auto;margin:0;padding:4px 0;background:var(--paper);color:var(--muted);font:10px/1.5 var(--mono);overflow-wrap:anywhere}
     .scope-bar{display:grid;gap:12px;font:10px var(--mono)}
     .scope-controls{display:grid;gap:12px;min-width:0}.scope-control{display:grid;gap:6px;min-width:0;color:var(--muted)}
@@ -403,6 +471,7 @@
     <section class="rerank" id="rerank"><p class="section-label" id="rerankLabel"></p><div class="rerank-row" id="rerankRow"></div></section>
     <section class="gallery-wrap" id="galleryWrap">
       <div class="gallery" id="gallery" aria-live="polite"></div>
+      <div class="sentry" id="sentry" aria-hidden="true" hidden></div>
       <div class="canvas-field" id="fieldViewport" hidden>
         <canvas id="fieldCanvas" tabindex="0" role="application" aria-label="3D embedding atlas. Drag to orbit, scroll to travel, and press Enter to explore the focused image."></canvas>
         <div class="atlas-tooltip" id="atlasTooltip" hidden></div>
@@ -466,6 +535,7 @@
     const pageUI={root:byId("pager"),prev:byId("pagePrev"),next:byId("pageNext"),count:byId("pageCount")};
     const fieldUI={viewport:byId("fieldViewport"),canvas:byId("fieldCanvas"),labels:byId("fieldLabels"),out:byId("fieldZoomOut"),reset:byId("fieldReset"),in:byId("fieldZoomIn"),tooltip:byId("atlasTooltip"),a11y:byId("atlasA11y")};
     const field={scene:[],clusters:[],cache:new Map(),loadQueue:[],loading:0,redrawTimer:0,candidates:new Set(),frame:0,drag:null,hover:-1,maxCache:180,inertia:{x:0,y:0},lastFrame:0,renderOrder:[]};
+    const gridLazy={rendered:0,observer:null,batch:36};
     const folderUI={root:byId("rootScope"),directory:byId("directoryScope"),directoryWrap:byId("directoryScopeWrap"),all:byId("allLibraryBtn"),label:byId("scopeLabel"),searchLabel:byId("searchScopeLabel"),list:byId("savedFolders"),notice:byId("folderNotice"),loadStatus:byId("folderLoadStatus"),retry:byId("retryFoldersBtn")};
     Object.assign(state,{folders:[],rootId:"",directory:"",foldersLoaded:false,foldersLoading:false,foldersError:"",folderRequestPending:false,folderRuns:new Map(),activeFolderJob:null,folderListKey:"",foldersPromise:null});
 
@@ -494,9 +564,10 @@
     function updateAtlasLabelsUI(){fieldUI.labels.setAttribute("aria-pressed",String(state.atlasLabels));fieldUI.labels.title=state.atlasLabels?"Hide region labels":"Show region labels"}
     function toggleAtlasLabels(){state.atlasLabels=!state.atlasLabels;try{localStorage.setItem("atlas-labels",String(state.atlasLabels))}catch{}updateAtlasLabelsUI();requestFieldDraw()}
     function activeLayout(){if(["home","text","image"].includes(state.mode)&&state.atlasActive)return "field";if(state.mode==="home")return state.homeLayout;if(["text","image"].includes(state.mode))return state.searchLayout;return "composition"}
-    function isAllResultsLayout(layout){return (layout||activeLayout())==="field"}
+    function isScrollableGrid(layout){return (layout||activeLayout())==="fixed-grid"&&["text","image"].includes(state.mode)}
+    function isAllResultsLayout(layout){const next=layout||activeLayout();return next==="field"||(next==="fixed-grid"&&["text","image"].includes(state.mode))}
     function syncLayout(){const next=activeLayout(),gallery=["home","text","image"].includes(state.mode),layout=state.mode==="home"?state.homeLayout:state.searchLayout;document.body.dataset.layout=next;document.documentElement.dataset.layout=next;el.layout.textContent="layout / "+(layout==="fixed-grid"?"grid":"composition");el.layout.hidden=!gallery||state.atlasActive;el.atlas.disabled=!gallery;el.atlas.setAttribute("aria-checked",String(Boolean(state.atlasActive)));el.atlas.title=state.atlasActive?"Return to images":"Show Atlas"}
-    function setMode(mode){state.mode=mode;document.body.dataset.mode=mode;syncLayout();const gallery=["home","text","image"].includes(mode);el.intro.hidden=true;el.galleryWrap.hidden=!gallery;el.duplicatesView.hidden=mode!=="duplicates";el.loading.hidden=mode!=="loading";el.empty.hidden=mode!=="empty";el.bar.hidden=mode!=="duplicates";el.rerank.classList.remove("visible");if(!gallery)pageUI.root.hidden=true;if(typeof updateScopeUI==="function")updateScopeUI()}
+    function setMode(mode){state.mode=mode;document.body.dataset.mode=mode;document.documentElement.dataset.mode=mode;syncLayout();const gallery=["home","text","image"].includes(mode);el.intro.hidden=true;el.galleryWrap.hidden=!gallery;el.duplicatesView.hidden=mode!=="duplicates";el.loading.hidden=mode!=="loading";el.empty.hidden=mode!=="empty";el.bar.hidden=mode!=="duplicates";el.rerank.classList.remove("visible");if(!gallery){pageUI.root.hidden=true;if(typeof stopGridLazy==="function")stopGridLazy()}if(typeof updateScopeUI==="function")updateScopeUI()}
     function configure(){el.meta.textContent="";el.shuffle.hidden=true;el.sort.hidden=true;el.topK.hidden=true}
     function showEmpty(title,copy,action){setMode("empty");el.emptyTitle.textContent=title;el.emptyCopy.textContent=copy;el.emptyBtn.textContent=action||"Open library"}
     function cancel(){if(state.controller)state.controller.abort();state.controller=null}
@@ -515,9 +586,7 @@
     function placeCard(card,index){const slots=state.mode==="home"?homeTemplates[state.homeTemplate]:state.mode==="text"?textSlots:imageSlots,slot=slots[index]||slots[slots.length-1];card.style.setProperty("--column",slot[0]+" / span "+slot[2]);card.style.setProperty("--row",slot[1]+" / span "+slot[3])}
     function cycleLayout(){const key=state.mode==="home"?"homeLayout":["text","image"].includes(state.mode)?"searchLayout":"";if(!key||state.atlasActive)return;const index=layouts.findIndex(layout=>layout.id===state[key]);state[key]=layouts[(index+1)%layouts.length].id;syncLayout();state.page=0;scrollTo(0,0);renderInitial()}
     function activateItem(item,index,event){if(state.selectMode){toggleSelected(item.path);return}if(!state.modelReady){openLightbox(index,state.displayItems);return}if(event&&(event.ctrlKey||event.metaKey)){event.preventDefault();openLightbox(index,state.displayItems);return}if(state.mode==="image"&&item._anchor){openLightbox(index,state.displayItems);return}searchImage({path:item.path,src:source(item,false)})}
-    function cardFor(item,index){const card=document.createElement("article"),itemRatio=aspectRatio(item),compositionRatio=Math.max(.62,Math.min(1.8,itemRatio));card.className="card"+(item._anchor?" anchor":"")+(state.selected.has(item.path)?" selected":"");card.style.setProperty("--ratio",compositionRatio+" / 1");card.dataset.ratio=String(itemRatio);placeCard(card,index);card.dataset.index=index;card.dataset.path=item.path;const media=document.createElement("div");media.className="card-media";const img=document.createElement("img");img.alt="";img.loading="eager";img.decoding="async";if(index<3)img.fetchPriority="high";img.addEventListener("load",()=>card.classList.add("loaded"),{once:true});img.addEventListener("error",()=>card.classList.add("loaded"),{once:true});const animated=item.media_kind&&item.media_kind!=="image";img.src=animated?source(item,false):source(item,true);media.append(img);card.append(media);
-      if(state.selectMode){const check=document.createElement("span");check.className="check";check.textContent=state.selected.has(item.path)?"✓":"";card.append(check)}
-      const open=document.createElement("button");open.className="card-open";open.type="button";open.ariaLabel=(item._anchor?"Open ":"Explore from ")+basename(item.path);open.addEventListener("click",event=>activateItem(item,index,event));card.append(open);return card}
+    function cardFor(item,index){const scrollable=typeof isScrollableGrid==="function"&&isScrollableGrid(),card=document.createElement("article"),itemRatio=aspectRatio(item),compositionRatio=Math.max(.62,Math.min(1.8,itemRatio));card.className="card"+(item._anchor?" anchor":"")+(state.selected.has(item.path)?" selected":"");card.style.setProperty("--ratio",compositionRatio+" / 1");card.dataset.ratio=String(itemRatio);if(!scrollable)placeCard(card,index);card.dataset.index=index;card.dataset.path=item.path;const media=document.createElement("div");media.className="card-media";const img=document.createElement("img");img.alt="";img.loading=scrollable&&index>=12?"lazy":"eager";img.decoding="async";if(index<3)img.fetchPriority="high";img.addEventListener("load",()=>card.classList.add("loaded"),{once:true});img.addEventListener("error",()=>card.classList.add("loaded"),{once:true});const animated=item.media_kind&&item.media_kind!=="image";img.src=animated||scrollable?source(item,false):source(item,true);media.append(img);card.append(media);if(state.selectMode){const check=document.createElement("span");check.className="check";check.textContent=state.selected.has(item.path)?"✓":"";card.append(check)}const open=document.createElement("button");open.className="card-open";open.type="button";open.ariaLabel=(item._anchor?"Open ":"Explore from ")+basename(item.path);open.addEventListener("click",event=>activateItem(item,index,event));card.append(open);return card}
     function currentPageItems(){if(isAllResultsLayout())return state.mode==="image"?[state.anchor,...state.items].filter(Boolean):state.items;const size=pageSize();if(state.mode==="home")return state.items.slice(0,size);if(state.mode==="image"){const start=state.page*size;return [state.anchor].concat(state.items.slice(start,start+size)).filter(Boolean)}const start=state.page*size;return state.items.slice(start,start+size)}
     function updatePager(){if(state.mode==="home"||isAllResultsLayout()){pageUI.root.hidden=true;return}const size=pageSize(),total=Math.max(1,Math.ceil(state.items.length/size));state.page=Math.min(state.page,total-1);pageUI.root.hidden=total<=1;pageUI.count.textContent=String(state.page+1).padStart(2,"0")+" / "+String(total).padStart(2,"0");pageUI.prev.disabled=state.page===0;pageUI.next.disabled=state.page===total-1}
     function fieldView(){return state.fieldViews[state.mode==="home"?"home":"search"]}
@@ -543,7 +612,10 @@
     function renderAtlasA11y(){fieldUI.a11y.replaceChildren();const frag=document.createDocumentFragment();state.displayItems.slice(0,120).forEach((item,index)=>{const li=document.createElement("li"),button=document.createElement("button");button.type="button";button.textContent=(index+1)+". "+basename(item.path);button.addEventListener("focus",()=>{field.hover=index;requestFieldDraw()});button.addEventListener("click",event=>activateItem(item,index,event));li.append(button);frag.append(li)});fieldUI.a11y.append(frag)}
     function renderField(){el.gallery.replaceChildren();fieldUI.viewport.hidden=false;field.scene=buildFieldScene(state.displayItems);field.hover=-1;renderAtlasA11y();requestAnimationFrame(()=>{resizeField();requestFieldDraw()})}
 
-    function renderInitial(){state.displayItems=currentPageItems();if(activeLayout()==="field"){renderField();updatePager();return}fieldUI.viewport.hidden=true;if(field.frame){cancelAnimationFrame(field.frame);field.frame=0}if(field.drag){if(fieldUI.canvas.hasPointerCapture(field.drag.id))fieldUI.canvas.releasePointerCapture(field.drag.id);field.drag=null;fieldUI.canvas.classList.remove("dragging");fieldUI.canvas.style.cursor="grab"}el.gallery.replaceChildren();const frag=document.createDocumentFragment();state.displayItems.forEach((item,index)=>frag.append(cardFor(item,index)));el.gallery.append(frag);updatePager()}
+    function stopGridLazy(){if(gridLazy.observer){gridLazy.observer.disconnect();gridLazy.observer=null}gridLazy.rendered=0;if(el.sentry)el.sentry.hidden=true}
+    function appendGridBatch(){if(!isScrollableGrid()||gridLazy.rendered>=state.displayItems.length){if(el.sentry)el.sentry.hidden=true;if(gridLazy.observer){gridLazy.observer.disconnect();gridLazy.observer=null}return 0}const start=gridLazy.rendered,end=Math.min(state.displayItems.length,start+gridLazy.batch),frag=document.createDocumentFragment();for(let index=start;index<end;index++)frag.append(cardFor(state.displayItems[index],index));el.gallery.append(frag);gridLazy.rendered=end;const hasMore=gridLazy.rendered<state.displayItems.length;if(el.sentry)el.sentry.hidden=!hasMore;if(!hasMore&&gridLazy.observer){gridLazy.observer.disconnect();gridLazy.observer=null}return end-start}
+    function observeGridLazy(){if(!isScrollableGrid()||gridLazy.rendered>=state.displayItems.length)return;if(!el.sentry||typeof IntersectionObserver!=="function"){while(appendGridBatch()>0){}return}el.sentry.hidden=false;gridLazy.observer=new IntersectionObserver(entries=>{if(!entries.some(entry=>entry.isIntersecting))return;appendGridBatch();if(gridLazy.observer&&el.sentry&&!el.sentry.hidden){gridLazy.observer.unobserve(el.sentry);gridLazy.observer.observe(el.sentry)}},{rootMargin:"600px 0px"});gridLazy.observer.observe(el.sentry)}
+    function renderInitial(){if(typeof stopGridLazy==="function")stopGridLazy();state.displayItems=currentPageItems();if(typeof scrollTo==="function")scrollTo(0,0);if(activeLayout()==="field"){renderField();updatePager();return}fieldUI.viewport.hidden=true;if(field.frame){cancelAnimationFrame(field.frame);field.frame=0}if(field.drag){if(fieldUI.canvas.hasPointerCapture(field.drag.id))fieldUI.canvas.releasePointerCapture(field.drag.id);field.drag=null;fieldUI.canvas.classList.remove("dragging");fieldUI.canvas.style.cursor="grab"}el.gallery.replaceChildren();if(isScrollableGrid()){appendGridBatch();observeGridLazy();updatePager();return}const frag=document.createDocumentFragment();state.displayItems.forEach((item,index)=>frag.append(cardFor(item,index)));el.gallery.append(frag);updatePager()}
     function changePage(delta){if(isAllResultsLayout())return;const size=pageSize(),total=Math.max(1,Math.ceil(state.items.length/size)),next=Math.max(0,Math.min(total-1,state.page+delta));if(next===state.page)return;state.page=next;renderInitial()}
 
     function addAtlasPosition(item){const atlas=state.atlasMap.get(item.path);return item.position?item:atlas?Object.assign({},item,atlas):item}
@@ -591,7 +663,7 @@
       ["dragenter","dragover","dragleave","drop"].forEach(type=>document.addEventListener(type,event=>{event.preventDefault();event.stopPropagation()}));document.addEventListener("dragenter",()=>{if(!state.modelReady)return;state.dragDepth++;el.drop.classList.add("active")});document.addEventListener("dragleave",()=>{state.dragDepth=Math.max(0,state.dragDepth-1);if(!state.dragDepth)el.drop.classList.remove("active")});document.addEventListener("drop",event=>{state.dragDepth=0;el.drop.classList.remove("active");const file=[...event.dataTransfer.files].find(f=>f.type.startsWith("image/"));file?searchImage({file:file}):toast("Drop an image file to search.","error")});
       document.addEventListener("keydown",event=>{const input=/INPUT|TEXTAREA|SELECT/.test(event.target.tagName),plain=!input&&!event.repeat&&!event.ctrlKey&&!event.metaKey&&!event.altKey;if(el.lightbox.open){if(event.key==="Escape"){event.preventDefault();closeLightbox()}if(event.key==="ArrowLeft")move(-1);if(event.key==="ArrowRight")move(1);return}if((event.key==="/"||(event.ctrlKey&&event.key.toLowerCase()==="k"))&&!input){event.preventDefault();el.input.focus();el.input.select()}else if(event.key==="Escape"){el.drawer.classList.contains("open")?closeDrawer():(state.atlasActive=false,loadHome())}else if(plain&&!isAllResultsLayout()&&event.key==="ArrowLeft"&&["text","image"].includes(state.mode)){event.preventDefault();changePage(-1)}else if(plain&&!isAllResultsLayout()&&event.key==="ArrowRight"&&["text","image"].includes(state.mode)){event.preventDefault();changePage(1)}else if(plain&&event.key.toLowerCase()==="r"&&state.mode==="home"){event.preventDefault();loadHome()}else if(plain&&event.key.toLowerCase()==="l"){event.preventDefault();cycleLayout()}else if(!input&&event.key.toLowerCase()==="d")showDuplicates();else if(plain&&event.key.toLowerCase()==="t"){event.preventDefault();toggleTheme()}else if(!input&&event.key.toLowerCase()==="f"){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen().catch(()=>{})}})
     }
-    async function init(){initTheme();bind();if(typeof bindLibraryRefresh==="function")bindLibraryRefresh();pageUI.prev.addEventListener("click",()=>changePage(-1));pageUI.next.addEventListener("click",()=>changePage(1));let resizeTimer=0;addEventListener("resize",()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(["home","text","image"].includes(state.mode)){state.page=0;renderInitial()}},120)});updateStatusUI();if(typeof loadFolders==="function")loadFolders();loadHome();getStatus();setInterval(()=>{if(state.indexing||state.statusUnavailable||(!state.modelReady&&!state.modelError))getStatus()},1800)}
+    async function init(){initTheme();bind();if(typeof bindLibraryRefresh==="function")bindLibraryRefresh();pageUI.prev.addEventListener("click",()=>changePage(-1));pageUI.next.addEventListener("click",()=>changePage(1));let resizeTimer=0;addEventListener("resize",()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(["home","text","image"].includes(state.mode)){if(typeof isScrollableGrid==="function"&&isScrollableGrid()){if(gridLazy.observer&&el.sentry&&!el.sentry.hidden){gridLazy.observer.unobserve(el.sentry);gridLazy.observer.observe(el.sentry)}}else{state.page=0;renderInitial()}}},120)});updateStatusUI();if(typeof loadFolders==="function")loadFolders();loadHome();getStatus();setInterval(()=>{if(state.indexing||state.statusUnavailable||(!state.modelReady&&!state.modelError))getStatus()},1800)}
     init();
   </script>
 </body>

@@ -13,30 +13,82 @@ function functions(context, ...names) {
     vm.runInContext(source, context);
   }
 }
-function node() {
-  return { hidden: false, attributes: {}, dataset: {}, classList: { toggle() {} }, style: { setProperty() {} },
-    setAttribute(key, value) { this.attributes[key] = value; } };
+function node(tagName = "div") {
+  const children = [];
+  const classes = new Set();
+  const styles = {};
+  const listeners = {};
+  return {
+    tagName: tagName.toUpperCase(),
+    hidden: false,
+    disabled: false,
+    attributes: {},
+    dataset: {},
+    children,
+    classList: {
+      add(...names) { names.forEach(name => classes.add(name)); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, force) {
+        if (force === undefined) classes.has(name) ? classes.delete(name) : classes.add(name);
+        else if (force) classes.add(name);
+        else classes.delete(name);
+      },
+      contains(name) { return classes.has(name); },
+    },
+    style: {
+      setProperty(key, value) { styles[key] = value; },
+      getPropertyValue(key) { return styles[key] || ""; },
+      removeProperty(key) { delete styles[key]; },
+    },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    append(...items) {
+      for (const item of items) {
+        if (item?.isFragment) children.push(...item.children);
+        else if (item) children.push(item);
+      }
+    },
+    replaceChildren(...items) {
+      children.length = 0;
+      this.append(...items);
+    },
+    addEventListener(type, fn) {
+      (listeners[type] ||= []).push(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of listeners[type] || []) fn(event);
+    },
+  };
 }
 function harness() {
   const controls = {};
   const el = new Proxy(controls, { get(target, key) { return target[key] ||= node(); } });
   const ctx = vm.createContext({
     el, URLSearchParams, innerWidth: 1200,
-    document: { body: { dataset: {} }, documentElement: { dataset: {} } },
-    pageUI: { root: node() }, homeTemplates: [[], [], []],
+    document: {
+      body: { dataset: {} },
+      documentElement: { dataset: {} },
+      createElement: tag => node(tag),
+      createDocumentFragment: () => ({ isFragment: true, children: [], append(...items) { this.children.push(...items); } }),
+    },
+    pageUI: { root: node(), prev: node(), next: node(), count: node() },
+    fieldUI: { viewport: node(), canvas: node() },
+    field: { frame: 0, drag: null, inertia: { x: 0, y: 0 } },
+    homeTemplates: [[[1, 1, 2, 2]], [[1, 2, 2, 2]], [[1, 1, 3, 2]]],
+    textSlots: [[5, 2, 4, 4]],
+    imageSlots: [[5, 2, 4, 4]],
     scopeName: () => "photos", cancel() {}, resetFieldView() {}, resetSelection() {},
     renderTrail() {}, configure() {}, scrollTo() {},
     showEmpty(title, message) { assert.fail(`${title}: ${message}`); },
     toast(message) { assert.fail(message); },
   });
   functions(ctx, "randomFieldView");
-  for (const name of ["state", "layouts"]) {
+  for (const name of ["state", "layouts", "gridLazy"]) {
     const declaration = lines.find(line => new RegExp(`^\\s*const ${name}=`).test(line));
     assert.ok(declaration, `Missing ${name}`);
     vm.runInContext(declaration.replace(`const ${name}=`, `globalThis.${name}=`).replace(/\{\{[\s\S]*?\}\}/g, "0"), ctx);
   }
   Object.assign(ctx.state, { loaded: 48, rootId: "photos", directory: "/photos/trips", folders: [] });
-  functions(ctx, "scopeQuery", "activeLayout", "isAllResultsLayout", "syncLayout", "pageSize", "currentPageItems",
+  functions(ctx, "scopeQuery", "activeLayout", "isScrollableGrid", "isAllResultsLayout", "syncLayout", "pageSize", "currentPageItems",
     "cycleLayout", "frameFolderView", "addAtlasPosition", "fetchAtlasPoints", "loadHomeSample", "loadHome", "toggleAtlas");
   ctx.setMode = mode => { ctx.state.mode = mode; ctx.syncLayout(); };
   ctx.renderInitial = () => { ctx.state.displayItems = ctx.currentPageItems(); };
@@ -136,11 +188,37 @@ for (const mode of ["text", "image"]) {
     assert.equal(ctx.state.anchorObjectUrl, mode === "image" ? "blob:reference" : "");
     assert.equal(ctx.state.trail, trail);
     assert.equal(ctx.state.page, 1);
-    assert.equal(ctx.state.displayItems[anchor ? 1 : 0].path, results[anchor ? 23 : 24].path);
+    assert.equal(ctx.state.displayItems.length, results.length + (anchor ? 1 : 0));
+    if (anchor) assert.equal(ctx.state.displayItems[0], anchor);
+    assert.equal(ctx.state.displayItems[anchor ? 1 : 0].path, results[0].path);
+    assert.equal(ctx.state.displayItems[ctx.state.displayItems.length - 1].path, results[results.length - 1].path);
     assert.equal(ctx.state.searchLayout, "fixed-grid");
     assert.equal(ctx.state.rootId, "photos");
     assert.equal(ctx.state.directory, "/photos/trips");
     assert.deepEqual(requests, ["/api/atlas"]);
+  });
+
+  test(`${mode} composition search Atlas preserves page pagination across toggle`, async () => {
+    const ctx = harness();
+    const results = Array.from({ length: 30 }, (_, index) => ({ path: `/photos/result-${index}.jpg`, score: 1 - index / 40 }));
+    const anchor = mode === "image" ? { path: "/reference.jpg", _anchor: true } : null;
+    Object.assign(ctx.state, { mode, items: results, query: mode === "text" ? "sunlit windows" : "", anchor,
+      page: 1, searchLayout: "composition" });
+    ctx.fetch = async () => response({
+      points: results.map((item, index) => ({ path: item.path, position: [index, 0, 0], cluster: 0 })),
+      next_offset: null,
+    });
+
+    await ctx.toggleAtlas();
+    assert.equal(ctx.activeLayout(), "field");
+    assert.equal(ctx.state.displayItems.length, results.length + (anchor ? 1 : 0));
+
+    await ctx.toggleAtlas();
+    assert.equal(ctx.activeLayout(), "composition");
+    assert.equal(ctx.state.page, 1);
+    assert.equal(ctx.state.displayItems.length, anchor ? 9 : 12);
+    if (anchor) assert.equal(ctx.state.displayItems[0], anchor);
+    assert.equal(ctx.state.displayItems[anchor ? 1 : 0].path, results[anchor ? 8 : 12].path);
   });
 }
 
@@ -288,4 +366,194 @@ test("folder controls can stay in Library while Browse closes it, and scope surv
   assert.equal(ctx.el.input.placeholder, "Search images");
   assert.equal(closes, 1);
   assert.equal(reloads, 4);
+});
+
+test("home in fixed-grid stays bounded on desktop and mobile", () => {
+  const ctx = harness();
+  const sample = Array.from({ length: 48 }, (_, index) => ({ path: `/photos/home-${index}.jpg` }));
+  Object.assign(ctx.state, { mode: "home", homeLayout: "fixed-grid", items: sample, homeItems: sample });
+  functions(ctx, "updatePager");
+
+  ctx.innerWidth = 1200;
+  assert.equal(ctx.isScrollableGrid(), false);
+  assert.equal(ctx.isAllResultsLayout(), false);
+  const desktopItems = ctx.currentPageItems();
+  assert.equal(desktopItems.length, 24);
+  assert.equal(desktopItems[0].path, sample[0].path);
+  assert.equal(desktopItems[23].path, sample[23].path);
+  ctx.updatePager();
+  assert.equal(ctx.pageUI.root.hidden, true);
+
+  ctx.innerWidth = 600;
+  assert.equal(ctx.isScrollableGrid(), false);
+  assert.equal(ctx.isAllResultsLayout(), false);
+  const mobileItems = ctx.currentPageItems();
+  assert.equal(mobileItems.length, 8);
+  assert.equal(mobileItems[0].path, sample[0].path);
+  assert.equal(mobileItems[7].path, sample[7].path);
+});
+
+test("search in fixed-grid removes pagination and exposes all results while composition paginates", () => {
+  const ctx = harness();
+  functions(ctx, "updatePager", "changePage");
+  const results = Array.from({ length: 100 }, (_, index) => ({ path: `/photos/search-${index}.jpg` }));
+
+  for (const mode of ["text", "image"]) {
+    const anchor = mode === "image" ? { path: "/reference.jpg", _anchor: true } : null;
+    Object.assign(ctx.state, { mode, items: results, anchor, page: 0, searchLayout: "fixed-grid", atlasActive: false });
+
+    assert.equal(ctx.isScrollableGrid(), true);
+    assert.equal(ctx.isAllResultsLayout(), true);
+    const gridItems = ctx.currentPageItems();
+    assert.equal(gridItems.length, results.length + (anchor ? 1 : 0));
+    if (anchor) assert.equal(gridItems[0], anchor);
+    assert.equal(gridItems[anchor ? 1 : 0].path, results[0].path);
+    assert.equal(gridItems[gridItems.length - 1].path, results[99].path);
+
+    ctx.pageUI.root.hidden = false;
+    ctx.updatePager();
+    assert.equal(ctx.pageUI.root.hidden, true);
+    ctx.changePage(1);
+    assert.equal(ctx.state.page, 0);
+
+    ctx.state.searchLayout = "composition";
+    assert.equal(ctx.isScrollableGrid(), false);
+    assert.equal(ctx.isAllResultsLayout(), false);
+    ctx.updatePager();
+    assert.equal(ctx.pageUI.root.hidden, false);
+    assert.equal(ctx.pageUI.count.textContent, mode === "text" ? "01 / 09" : "01 / 13");
+    assert.equal(ctx.pageUI.prev.disabled, true);
+    assert.equal(ctx.pageUI.next.disabled, false);
+
+    ctx.changePage(1);
+    assert.equal(ctx.state.page, 1);
+    assert.equal(ctx.state.displayItems[anchor ? 1 : 0].path, results[anchor ? 8 : 12].path);
+  }
+});
+
+test("scrollable search grid lazy-loads batches via IntersectionObserver and falls back when unavailable", () => {
+  const ctx = harness();
+  const items = Array.from({ length: 90 }, (_, index) => ({
+    path: `/photos/batch-${index}.jpg`,
+    thumbnail_url: `/api/thumbnail?path=batch-${index}.jpg`,
+    asset_url: `/api/image?path=batch-${index}.jpg`,
+    media_kind: "image",
+  }));
+  const observers = [];
+  class MockIntersectionObserver {
+    constructor(callback, options) {
+      this.callback = callback;
+      this.options = options;
+      this.observed = [];
+      this.unobserved = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) { this.observed.push(target); }
+    unobserve(target) { this.unobserved.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+  ctx.IntersectionObserver = MockIntersectionObserver;
+  Object.assign(ctx.state, { mode: "text", searchLayout: "fixed-grid", items, atlasActive: false });
+  functions(ctx, "basename", "source", "aspectRatio", "placeCard", "cardFor", "updatePager",
+    "stopGridLazy", "appendGridBatch", "observeGridLazy", "renderInitial");
+
+  ctx.renderInitial();
+  assert.equal(ctx.el.gallery.children.length, 36);
+  assert.equal(ctx.gridLazy.rendered, 36);
+  assert.equal(ctx.el.sentry.hidden, false);
+  assert.equal(ctx.pageUI.root.hidden, true);
+  assert.equal(observers.length, 1);
+  const observer = observers[0];
+  assert.equal(observer.options.rootMargin, "600px 0px");
+  assert.deepEqual(observer.observed, [ctx.el.sentry]);
+  assert.equal(observer.disconnected, false);
+
+  observer.callback([{ isIntersecting: false }]);
+  assert.equal(ctx.el.gallery.children.length, 36);
+  assert.equal(ctx.gridLazy.rendered, 36);
+
+  observer.callback([{ isIntersecting: true }]);
+  assert.equal(ctx.el.gallery.children.length, 72);
+  assert.equal(ctx.gridLazy.rendered, 72);
+  assert.equal(ctx.el.sentry.hidden, false);
+  assert.equal(observer.disconnected, false);
+  assert.deepEqual(observer.unobserved, [ctx.el.sentry]);
+  assert.equal(observer.observed.length, 2);
+
+  observer.callback([{ isIntersecting: true }]);
+  assert.equal(ctx.el.gallery.children.length, 90);
+  assert.equal(ctx.gridLazy.rendered, 90);
+  assert.equal(ctx.el.sentry.hidden, true);
+  assert.equal(observer.disconnected, true);
+  assert.equal(ctx.gridLazy.observer, null);
+  assert.equal(ctx.el.gallery.children[0].dataset.path, items[0].path);
+  assert.equal(ctx.el.gallery.children[89].dataset.path, items[89].path);
+
+  // Calling stopGridLazy mid-scroll disconnects an active observer and resets rendered count.
+  ctx.renderInitial();
+  assert.equal(observers.length, 2);
+  assert.equal(ctx.gridLazy.rendered, 36);
+  ctx.stopGridLazy();
+  assert.equal(observers[1].disconnected, true);
+  assert.equal(ctx.gridLazy.observer, null);
+  assert.equal(ctx.gridLazy.rendered, 0);
+  assert.equal(ctx.el.sentry.hidden, true);
+
+  // Without IntersectionObserver, all 90 items render synchronously to the end.
+  ctx.IntersectionObserver = undefined;
+  ctx.renderInitial();
+  assert.equal(ctx.el.gallery.children.length, 90);
+  assert.equal(ctx.gridLazy.rendered, 90);
+  assert.equal(ctx.el.sentry.hidden, true);
+  assert.equal(ctx.gridLazy.observer, null);
+  assert.equal(ctx.el.gallery.children[89].dataset.path, items[89].path);
+});
+
+test("cardFor uses thumbnails and lazy loading in scrollable search grid while home fixed-grid stays eager and full-res", () => {
+  const ctx = harness();
+  functions(ctx, "basename", "source", "aspectRatio", "placeCard", "cardFor");
+  const item = {
+    path: "/photos/sunlit.jpg",
+    thumbnail_url: "/api/thumbnail?path=%2Fphotos%2Fsunlit.jpg",
+    asset_url: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
+    media_kind: "image",
+    width: 1200,
+    height: 900,
+  };
+  const imgOf = card => card.children[0].children[0];
+
+  Object.assign(ctx.state, { mode: "text", searchLayout: "fixed-grid", atlasActive: false });
+  const firstSearchCard = ctx.cardFor(item, 0);
+  assert.equal(imgOf(firstSearchCard).src, item.thumbnail_url);
+  assert.equal(imgOf(firstSearchCard).loading, "eager");
+  assert.equal(imgOf(firstSearchCard).fetchPriority, "high");
+  assert.equal(firstSearchCard.style.getPropertyValue("--column"), "");
+  assert.equal(firstSearchCard.style.getPropertyValue("--row"), "");
+
+  const eleventhSearchCard = ctx.cardFor(item, 11);
+  assert.equal(imgOf(eleventhSearchCard).src, item.thumbnail_url);
+  assert.equal(imgOf(eleventhSearchCard).loading, "eager");
+
+  const twelfthSearchCard = ctx.cardFor(item, 12);
+  assert.equal(imgOf(twelfthSearchCard).src, item.thumbnail_url);
+  assert.equal(imgOf(twelfthSearchCard).loading, "lazy");
+  assert.equal(twelfthSearchCard.style.getPropertyValue("--column"), "");
+
+  Object.assign(ctx.state, { mode: "image", searchLayout: "fixed-grid", atlasActive: false });
+  const imageSearchLazyCard = ctx.cardFor(item, 12);
+  assert.equal(imgOf(imageSearchLazyCard).src, item.thumbnail_url);
+  assert.equal(imgOf(imageSearchLazyCard).loading, "lazy");
+
+  Object.assign(ctx.state, { mode: "home", homeLayout: "fixed-grid", atlasActive: false });
+  const homeEarlyCard = ctx.cardFor(item, 0);
+  assert.equal(imgOf(homeEarlyCard).src, item.asset_url);
+  assert.equal(imgOf(homeEarlyCard).loading, "eager");
+  assert.notEqual(homeEarlyCard.style.getPropertyValue("--column"), "");
+  assert.notEqual(homeEarlyCard.style.getPropertyValue("--row"), "");
+
+  const homeLateCard = ctx.cardFor(item, 15);
+  assert.equal(imgOf(homeLateCard).src, item.asset_url);
+  assert.equal(imgOf(homeLateCard).loading, "eager");
+  assert.notEqual(homeLateCard.style.getPropertyValue("--column"), "");
 });

@@ -10,7 +10,7 @@ results.
 |---|---:|---:|---|
 | Composition | Home/text: 12; image search: 8 + query | Home: 9; text: 8; image search: 3 + query | Search results paginate |
 | Atlas | All projected assets | All loaded search results | PCA-projected CLIP space; drag to orbit and scroll or use controls to travel |
-| Fixed grid | 6 × 4: 24 tiles | 2 × 4: 8 tiles | Search results paginate |
+| Fixed grid | Home: 6 × 4 (24 tiles); search: 6-column continuous grid | Home: 2 × 4 (8 tiles); search: 2-column continuous grid | Home stays bounded; search results scroll continuously to the end with lazy loading (no pagination) |
 
 Home draws a fresh random sample of up to 48 photos when opened or refreshed with
 `R`. The sample respects the selected folder and subfolder. Switching image layouts
