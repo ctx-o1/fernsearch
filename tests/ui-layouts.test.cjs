@@ -557,3 +557,127 @@ test("cardFor uses thumbnails and lazy loading in scrollable search grid while h
   assert.equal(imgOf(homeLateCard).loading, "eager");
   assert.notEqual(homeLateCard.style.getPropertyValue("--column"), "");
 });
+
+test("cardConfidence computes anchor, home filename, text/rerank/image scores, and paginated global ranks", () => {
+  const ctx = harness();
+  functions(ctx, "basename", "cardConfidence");
+  const confidence = (item, index) => ({ ...ctx.cardConfidence(item, index) });
+
+  Object.assign(ctx.state, { mode: "image", searchLayout: "composition", page: 0, atlasActive: false });
+  assert.deepEqual(confidence({ path: "/photos/query.jpg", _anchor: true }, 0), { kind: "anchor", label: "query" });
+
+  Object.assign(ctx.state, { mode: "home", homeLayout: "composition" });
+  assert.deepEqual(confidence({ path: "/photos/trips/sunlit.jpg", score: 0.9 }, 0), { kind: "file", label: "sunlit.jpg" });
+
+  Object.assign(ctx.state, { mode: "text", searchLayout: "composition", page: 0, atlasActive: false });
+  assert.deepEqual(confidence({ path: "/photos/a.jpg", retrieval_score: 0.318 }, 0), {
+    kind: "score", value: 0.318, percent: "31.8%", rank: "#01", high: true,
+  });
+  assert.deepEqual(confidence({ path: "/photos/b.jpg", retrieval_score: 0.214 }, 1), {
+    kind: "score", value: 0.214, percent: "21.4%", rank: "#02", high: false,
+  });
+
+  assert.deepEqual(confidence({
+    path: "/photos/c.jpg", score: 0.21, reranked: true, rerank_score: 0.924, final_rank: 2,
+  }, 4), {
+    kind: "score", value: 0.924, percent: "92.4%", rank: "#02", high: true,
+  });
+
+  Object.assign(ctx.state, { mode: "image", searchLayout: "composition", page: 0, atlasActive: false });
+  assert.deepEqual(confidence({ path: "/photos/match.jpg", score: 0.876 }, 1), {
+    kind: "score", value: 0.876, percent: "87.6%", rank: "#01", high: true,
+  });
+
+  Object.assign(ctx.state, { mode: "text", searchLayout: "composition", page: 1, atlasActive: false });
+  ctx.innerWidth = 1200;
+  assert.deepEqual(confidence({ path: "/photos/page2.jpg", score: 0.318 }, 0), {
+    kind: "score", value: 0.318, percent: "31.8%", rank: "#13", high: true,
+  });
+});
+
+test("cardFor renders confidence HUD pills for search results, anchors, and home cards", () => {
+  const ctx = harness();
+  functions(ctx, "basename", "source", "aspectRatio", "placeCard", "cardConfidence", "cardFor");
+  const findByClass = (root, cls) => root.children.find(child => child.className === cls);
+
+  Object.assign(ctx.state, { mode: "text", searchLayout: "composition", page: 0, atlasActive: false });
+  const highCard = ctx.cardFor({ path: "/photos/sunlit.jpg", score: 0.318 }, 0);
+  const highHud = findByClass(highCard, "card-hud");
+  assert.ok(highHud);
+  assert.equal(highHud.attributes["aria-hidden"], "true");
+  assert.equal(findByClass(highHud, "hud-rank")?.textContent, "#01");
+  const bar = findByClass(highHud, "hud-bar");
+  assert.ok(bar);
+  assert.equal(bar.children[0]?.className, "hud-fill");
+  assert.equal(findByClass(highHud, "hud-score")?.textContent, "31.8%");
+  assert.equal(highCard.style.getPropertyValue("--conf"), "0.318");
+  assert.equal(highCard.dataset.confidence, "high");
+  assert.equal(findByClass(highCard, "card-open")?.ariaLabel, "Explore from sunlit.jpg (31.8% match)");
+
+  const lowCard = ctx.cardFor({ path: "/photos/dusk.jpg", score: 0.214 }, 1);
+  assert.equal(lowCard.style.getPropertyValue("--conf"), "0.214");
+  assert.equal(lowCard.dataset.confidence, undefined);
+  assert.equal(findByClass(lowCard, "card-open")?.ariaLabel, "Explore from dusk.jpg (21.4% match)");
+
+  Object.assign(ctx.state, { mode: "image", searchLayout: "composition", page: 0, atlasActive: false });
+  const anchorCard = ctx.cardFor({ path: "/photos/ref.jpg", _anchor: true }, 0);
+  const anchorHud = findByClass(anchorCard, "card-hud");
+  assert.ok(anchorHud);
+  assert.ok(findByClass(anchorHud, "hud-dot"));
+  assert.equal(findByClass(anchorHud, "hud-label")?.textContent, "query");
+  assert.equal(anchorCard.style.getPropertyValue("--conf"), "");
+  assert.equal(anchorCard.dataset.confidence, undefined);
+  assert.equal(findByClass(anchorCard, "card-open")?.ariaLabel, "Open ref.jpg");
+
+  Object.assign(ctx.state, { mode: "home", homeLayout: "composition", atlasActive: false });
+  const homeCard = ctx.cardFor({ path: "/photos/trips/lake.jpg", score: 0.9 }, 0);
+  const homeHud = findByClass(homeCard, "card-hud");
+  assert.ok(homeHud);
+  assert.equal(homeHud.children.length, 1);
+  assert.equal(findByClass(homeHud, "hud-label")?.textContent, "lake.jpg");
+  assert.equal(homeCard.style.getPropertyValue("--conf"), "");
+  assert.equal(homeCard.dataset.confidence, undefined);
+  assert.equal(findByClass(homeCard, "card-open")?.ariaLabel, "Explore from lake.jpg");
+});
+
+test("bindGalleryHover tracks mouse parallax across cards and ignores touch and reduced motion", () => {
+  const ctx = harness();
+  let reducedMotion = false;
+  ctx.matchMedia = query => ({ matches: query === "(prefers-reduced-motion: reduce)" && reducedMotion });
+  functions(ctx, "bindGalleryHover");
+
+  const makeCard = rect => {
+    const card = node("article");
+    card.getBoundingClientRect = () => rect;
+    card.closest = selector => (selector === ".card" ? card : null);
+    return card;
+  };
+  const cardA = makeCard({ left: 100, top: 200, width: 200, height: 100 });
+  const cardB = makeCard({ left: 320, top: 200, width: 200, height: 100 });
+  const innerA = { closest: selector => (selector === ".card" ? cardA : null) };
+
+  ctx.bindGalleryHover();
+
+  ctx.el.gallery.dispatch("pointermove", { pointerType: "mouse", target: innerA, clientX: 250, clientY: 225 });
+  assert.equal(cardA.style.getPropertyValue("--hx"), "2.25px");
+  assert.equal(cardA.style.getPropertyValue("--hy"), "-1.75px");
+
+  ctx.el.gallery.dispatch("pointermove", { pointerType: "mouse", target: cardB, clientX: 320, clientY: 300 });
+  assert.equal(cardA.style.getPropertyValue("--hx"), "");
+  assert.equal(cardA.style.getPropertyValue("--hy"), "");
+  assert.equal(cardB.style.getPropertyValue("--hx"), "-4.50px");
+  assert.equal(cardB.style.getPropertyValue("--hy"), "3.50px");
+
+  ctx.el.gallery.dispatch("pointerleave");
+  assert.equal(cardB.style.getPropertyValue("--hx"), "");
+  assert.equal(cardB.style.getPropertyValue("--hy"), "");
+
+  ctx.el.gallery.dispatch("pointermove", { pointerType: "touch", target: cardA, clientX: 250, clientY: 225 });
+  assert.equal(cardA.style.getPropertyValue("--hx"), "");
+  assert.equal(cardA.style.getPropertyValue("--hy"), "");
+
+  reducedMotion = true;
+  ctx.el.gallery.dispatch("pointermove", { pointerType: "mouse", target: cardA, clientX: 250, clientY: 225 });
+  assert.equal(cardA.style.getPropertyValue("--hx"), "");
+  assert.equal(cardA.style.getPropertyValue("--hy"), "");
+});
