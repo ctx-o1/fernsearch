@@ -681,3 +681,230 @@ test("bindGalleryHover tracks mouse parallax across cards and ignores touch and 
   assert.equal(cardA.style.getPropertyValue("--hx"), "");
   assert.equal(cardA.style.getPropertyValue("--hy"), "");
 });
+
+function transitionHarness() {
+  const ctx = harness();
+  let reducedMotion = false;
+  let nextTimerId = 1;
+  const timers = new Map();
+  ctx.innerWidth = 1200;
+  ctx.innerHeight = 800;
+  ctx.document.body = node("body");
+  ctx.matchMedia = query => ({ matches: query === "(prefers-reduced-motion: reduce)" && reducedMotion });
+  ctx.setTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  ctx.clearTimeout = id => { timers.delete(id); };
+  ctx.stageUI = { root: node("div"), frame: node("figure"), img: node("img"), caption: node("div") };
+  const decl = lines.find(line => /^\s*const stageState=/.test(line));
+  assert.ok(decl, "Missing stageState");
+  vm.runInContext(decl.replace("const stageState=", "globalThis.stageState="), ctx);
+  functions(ctx, "aspectRatio", "containedRect", "rectTransform",
+    "clearImageTransition", "startImageTransition", "settleImageTransition", "cancel");
+  return {
+    ctx,
+    timers,
+    setReducedMotion(value) { reducedMotion = value; },
+    flushTimers() {
+      for (const [id, entry] of [...timers.entries()]) {
+        timers.delete(id);
+        entry.fn();
+      }
+    },
+  };
+}
+
+test("containedRect and rectTransform compute aspect-fit geometry and FLIP transforms", () => {
+  const { ctx } = transitionHarness();
+
+  const portraitInLandscape = ctx.containedRect({ left: 100, top: 50, width: 400, height: 200 }, 0.75);
+  assert.deepEqual({ ...portraitInLandscape }, { left: 225, top: 50, width: 150, height: 200 });
+
+  const landscapeInPortrait = ctx.containedRect({ left: 40, top: 20, width: 200, height: 400 }, 2);
+  assert.deepEqual({ ...landscapeInPortrait }, { left: 40, top: 170, width: 200, height: 100 });
+
+  const from = { left: 100, top: 50, width: 200, height: 100 };
+  const center = { left: 300, top: 250, width: 400, height: 200 };
+  assert.equal(ctx.rectTransform(from, center), "translate3d(-300.00px,-250.00px,0) scale(0.5000)");
+  assert.equal(ctx.rectTransform(center, center), "translate3d(0.00px,0.00px,0) scale(1.0000)");
+});
+
+test("startImageTransition, settleImageTransition, and clearImageTransition drive the zero-delay FLIP lifecycle", () => {
+  const { ctx, timers, flushTimers } = transitionHarness();
+  let preReflowTransform = "";
+  Object.defineProperty(ctx.stageUI.frame, "offsetWidth", {
+    get() {
+      preReflowTransform = ctx.stageUI.frame.style.transform;
+      return 300;
+    },
+  });
+
+  const originRect = { left: 80, top: 120, width: 240, height: 180 };
+  const started = ctx.startImageTransition({
+    path: "/photos/sunlit.jpg",
+    originRect,
+    originRatio: 4 / 3,
+    originSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
+  });
+
+  assert.equal(started, true);
+  assert.equal(ctx.stageState.active, true);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), true);
+  assert.equal(ctx.document.body.classList.contains("image-transition"), true);
+  assert.equal(ctx.stageUI.img.src, "/api/image?path=%2Fphotos%2Fsunlit.jpg");
+  const expectedCenter = ctx.containedRect({ left: 370, top: 178, width: 460, height: 416 }, 4 / 3);
+  assert.deepEqual({ ...ctx.stageState.center }, { ...expectedCenter });
+  assert.equal(ctx.stageUI.frame.style.left, `${expectedCenter.left}px`);
+  assert.equal(ctx.stageUI.frame.style.top, `${expectedCenter.top}px`);
+  assert.equal(ctx.stageUI.frame.style.width, `${expectedCenter.width}px`);
+  assert.equal(ctx.stageUI.frame.style.height, `${expectedCenter.height}px`);
+  assert.equal(preReflowTransform, ctx.rectTransform(ctx.containedRect(originRect, 4 / 3), expectedCenter));
+  assert.equal(ctx.stageUI.frame.style.transform, "translate3d(0,0,0) scale(1)");
+
+  // Settle into a rendered .card.anchor in gallery mode.
+  ctx.state.mode = "image";
+  ctx.state.searchLayout = "composition";
+  ctx.state.atlasActive = false;
+  ctx.state.token = 7;
+  const anchorRect = { left: 420, top: 160, width: 360, height: 270 };
+  const anchorMedia = node("div");
+  anchorMedia.getBoundingClientRect = () => anchorRect;
+  const anchorCard = node("article");
+  anchorCard.querySelector = selector => (selector === ".card-media" ? anchorMedia : null);
+  ctx.el.gallery.querySelector = selector => (selector === ".card.anchor" ? anchorCard : null);
+
+  // Stale token must be ignored.
+  ctx.settleImageTransition(6);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), true);
+  assert.equal(ctx.stageUI.root.classList.contains("settling"), false);
+
+  ctx.settleImageTransition(7);
+  assert.equal(ctx.document.body.classList.contains("image-transition"), false);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), false);
+  assert.equal(ctx.stageUI.root.classList.contains("settling"), true);
+  assert.equal(ctx.el.gallery.classList.contains("revealing"), true);
+  assert.equal(anchorCard.classList.contains("anchor-handoff"), true);
+  assert.equal(ctx.stageUI.frame.style.transform, ctx.rectTransform(ctx.containedRect(anchorRect, 4 / 3), expectedCenter));
+  assert.equal(timers.size, 2);
+
+  flushTimers();
+  assert.equal(anchorCard.classList.contains("anchor-handoff"), false);
+  assert.equal(ctx.stageUI.root.classList.contains("settling"), false);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), false);
+  assert.equal(ctx.el.gallery.classList.contains("revealing"), false);
+  assert.equal(ctx.stageState.active, false);
+  assert.equal(ctx.stageState.handoff, null);
+  assert.equal(ctx.stageUI.frame.style.transform, "");
+  assert.equal(ctx.stageUI.frame.style.transition, "");
+  assert.equal(ctx.stageUI.frame.style.opacity, "");
+});
+
+test("startImageTransition respects prefers-reduced-motion and cancel cleans up active transitions", () => {
+  const { ctx, timers, setReducedMotion } = transitionHarness();
+
+  setReducedMotion(true);
+  const reduced = ctx.startImageTransition({
+    path: "/photos/sunlit.jpg",
+    originRect: { left: 80, top: 120, width: 240, height: 180 },
+    originRatio: 4 / 3,
+    originSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
+  });
+  assert.equal(reduced, false);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), false);
+  assert.equal(ctx.document.body.classList.contains("image-transition"), false);
+  assert.equal(ctx.stageState.active, false);
+
+  setReducedMotion(false);
+  let aborted = false;
+  ctx.state.controller = { abort() { aborted = true; } };
+  assert.equal(ctx.startImageTransition({
+    path: "/photos/sunlit.jpg",
+    originRect: { left: 80, top: 120, width: 240, height: 180 },
+    originRatio: 4 / 3,
+    originSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
+  }), true);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), true);
+  assert.equal(ctx.document.body.classList.contains("image-transition"), true);
+
+  ctx.cancel();
+  assert.equal(aborted, true);
+  assert.equal(ctx.state.controller, null);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), false);
+  assert.equal(ctx.stageUI.root.classList.contains("settling"), false);
+  assert.equal(ctx.document.body.classList.contains("image-transition"), false);
+  assert.equal(ctx.stageState.active, false);
+
+  // Cancelling mid-settle also removes settling/revealing/anchor-handoff and clears pending timers.
+  assert.equal(ctx.startImageTransition({
+    path: "/photos/sunlit.jpg",
+    originRect: { left: 80, top: 120, width: 240, height: 180 },
+    originRatio: 4 / 3,
+    originSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
+  }), true);
+  ctx.state.mode = "image";
+  ctx.state.token = 3;
+  const anchorMedia = node("div");
+  anchorMedia.getBoundingClientRect = () => ({ left: 400, top: 150, width: 300, height: 225 });
+  const anchorCard = node("article");
+  anchorCard.querySelector = selector => (selector === ".card-media" ? anchorMedia : null);
+  ctx.el.gallery.querySelector = selector => (selector === ".card.anchor" ? anchorCard : null);
+  ctx.settleImageTransition(3);
+  assert.equal(timers.size, 2);
+
+  ctx.cancel();
+  assert.equal(timers.size, 0);
+  assert.equal(ctx.stageUI.root.classList.contains("active"), false);
+  assert.equal(ctx.stageUI.root.classList.contains("settling"), false);
+  assert.equal(ctx.el.gallery.classList.contains("revealing"), false);
+  assert.equal(anchorCard.classList.contains("anchor-handoff"), false);
+  assert.equal(ctx.document.body.classList.contains("image-transition"), false);
+  assert.equal(ctx.stageState.active, false);
+});
+
+test("activateItem extracts origin geometry and source from a clicked gallery card for searchImage", () => {
+  const ctx = harness();
+  ctx.state.modelReady = true;
+  ctx.state.mode = "home";
+  const calls = [];
+  ctx.searchImage = options => calls.push(options);
+  ctx.openLightbox = () => assert.fail("normal click should start image search, not open lightbox");
+  functions(ctx, "source", "activateItem");
+
+  const rect = { left: 140, top: 90, width: 260, height: 195 };
+  const media = node("div");
+  media.getBoundingClientRect = () => rect;
+  const img = { naturalWidth: 1600, naturalHeight: 1200, currentSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg", src: "/api/thumbnail?path=%2Fphotos%2Fsunlit.jpg" };
+  const card = node("article");
+  card.dataset.ratio = "1.5";
+  card.querySelector = selector => (selector === ".card-media" ? media : selector === "img" ? img : null);
+  const button = { closest: selector => (selector === ".card" ? card : null) };
+  const item = { path: "/photos/sunlit.jpg", thumbnail_url: "/api/thumbnail?path=%2Fphotos%2Fsunlit.jpg" };
+
+  ctx.activateItem(item, 0, { currentTarget: button });
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual({ ...calls[0] }, {
+    path: item.path,
+    src: item.thumbnail_url,
+    originRect: rect,
+    originRatio: 1600 / 1200,
+    originSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
+  });
+
+  // Falls back to card.dataset.ratio and img.src when natural dimensions/currentSrc are unavailable.
+  img.naturalWidth = 0;
+  img.naturalHeight = 0;
+  img.currentSrc = "";
+  ctx.activateItem(item, 0, { currentTarget: button });
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual({ ...calls[1] }, {
+    path: item.path,
+    src: item.thumbnail_url,
+    originRect: rect,
+    originRatio: 1.5,
+    originSrc: "/api/thumbnail?path=%2Fphotos%2Fsunlit.jpg",
+  });
+});
