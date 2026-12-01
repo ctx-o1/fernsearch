@@ -1,0 +1,111 @@
+import sys
+
+import pytest
+
+
+@pytest.fixture
+def cli_calls(monkeypatch, tmp_path):
+    from fern import cli
+
+    calls = []
+    root = {"id": "photos", "path": str(tmp_path / "photos"), "count": 3,
+            "include_media": True, "last_run": {"status": "completed"}}
+
+    class Engine:
+        collection_name = "fixture"
+
+        def __init__(self, **kwargs):
+            calls.append(("init", kwargs))
+
+        def list_folders(self):
+            return [root]
+
+        def get_folder(self, root_id):
+            assert root_id == "photos"
+            return root
+
+        def remove_folder(self, root_id):
+            calls.append(("remove", root_id))
+
+        def index_images(self, path, **kwargs):
+            calls.append(("index", path, kwargs))
+            return True
+
+        def clear_database(self):
+            pytest.fail("A folder rebuild must never clear the whole library")
+
+        def get_stats(self):
+            return {"total_images": 3, "collection_name": "fixture"}
+
+        def search(self, query, top_k, **kwargs):
+            calls.append(("search", query, top_k, kwargs))
+            return []
+
+        def display_results(self, results):
+            pass
+
+    monkeypatch.setattr(cli, "LocalImageSearch", Engine)
+    return cli, calls, root
+
+
+@pytest.mark.parametrize("arguments", [["folders"], ["folders", "list"]])
+def test_folder_listing_does_not_load_model(monkeypatch, cli_calls, capsys, arguments):
+    cli, calls, _ = cli_calls
+    monkeypatch.setattr(sys, "argv", ["fern", *arguments])
+    cli.main()
+    assert calls[0][1]["defer_model"] is True
+    output = capsys.readouterr().out
+    assert "photos" in output
+    assert "Database:" in output
+    assert "Model:" in output
+
+
+@pytest.mark.parametrize("action,resume", [("refresh", True), ("rebuild", False)])
+def test_folder_index_actions_are_scoped(monkeypatch, cli_calls, action, resume):
+    cli, calls, root = cli_calls
+    monkeypatch.setattr(sys, "argv", ["fern", "folders", action, "photos"])
+    cli.main()
+    assert calls[0][1]["defer_model"] is False
+    assert calls[1] == ("index", root["path"], {"resume": resume, "include_media": True})
+
+
+def test_folder_removal_does_not_load_model_or_delete_sources(monkeypatch, cli_calls):
+    cli, calls, _ = cli_calls
+    monkeypatch.setattr(sys, "argv", ["fern", "folders", "remove", "photos"])
+    cli.main()
+    assert calls[0][1]["defer_model"] is True
+    assert calls[1] == ("remove", "photos")
+
+
+def test_embed_reindex_never_clears_other_folders(monkeypatch, cli_calls):
+    cli, calls, root = cli_calls
+    monkeypatch.setattr(sys, "argv", ["fern", "embed", root["path"], "--reindex"])
+    cli.main()
+    assert calls[1][0:2] == ("index", root["path"])
+    assert calls[1][2]["resume"] is False
+
+
+@pytest.mark.parametrize(
+    "command", [["embed", "photos"], ["folders", "refresh", "photos"], ["folders", "rebuild", "photos"]]
+)
+def test_index_commands_announce_model_loading_before_constructor(
+    monkeypatch, cli_calls, capsys, command
+):
+    cli, _, _ = cli_calls
+    constructor = cli.LocalImageSearch
+    monkeypatch.delenv("FERN_DEBUG", raising=False)
+
+    def load_model(**kwargs):
+        assert "Loading model:" in capsys.readouterr().out
+        return constructor(**kwargs)
+
+    monkeypatch.setattr(cli, "LocalImageSearch", load_model)
+    monkeypatch.setattr(sys, "argv", ["fern", *command])
+    cli.main()
+
+
+def test_search_passes_root_filter_to_engine(monkeypatch, cli_calls):
+    cli, calls, _ = cli_calls
+    monkeypatch.setattr(sys, "argv", ["fern", "search", "red car", "--folder", "photos"])
+    cli.main()
+    assert calls[-1] == ("search", "red car", 5, {"root_id": "photos"})

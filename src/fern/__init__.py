@@ -8,7 +8,7 @@ configure_library_output()
 __version__ = "1.0.0"
 __all__ = ["LocalImageSearch", "AVAILABLE_MODELS", "DEFAULT_MODEL"]
 
-from fern.embed import (
+from fern.embed import (  # noqa: E402
     AVAILABLE_MODELS,
     DEFAULT_MODEL,
     LocalImageSearch,

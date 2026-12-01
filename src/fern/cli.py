@@ -10,6 +10,7 @@ from fern.embed import (
     list_available_models,
 )
 from fern.diagnostics import debug_enabled
+from fern.paths import resolve_db_path
 from fern.reranker import DEFAULT_MODEL as DEFAULT_RERANKER_MODEL
 from fern.reranker import Qwen3VLReranker
 
@@ -39,7 +40,8 @@ def cmd_embed(args):
         print(f"[INFO] Using device: {device}")
         if device == "cpu":
             print("[WARNING] Running on CPU - this will be slow. Consider using a CUDA-enabled PyTorch for GPU acceleration.")
-        print(f"Loading model: {args.model}")
+
+    print(f"Loading model: {args.model} ({device.upper()})", flush=True)
     
     try:
         searcher = LocalImageSearch(
@@ -49,18 +51,17 @@ def cmd_embed(args):
         print(f"[ERROR] Failed to load model: {e}")
         sys.exit(1)
     
-    # Clear and reindex if requested
-    if args.reindex:
-        print("Clearing existing collection...")
-        searcher.clear_database()
-    
     # Index images with specified batch size
-    success = searcher.index_images(
-        args.folder, 
-        resume=not args.reindex,
-        batch_size=args.batch,
-        include_media=args.media,
-    )
+    try:
+        success = searcher.index_images(
+            args.folder,
+            resume=not args.reindex,
+            batch_size=args.batch,
+            include_media=args.media,
+        )
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"[ERROR] {error}")
+        sys.exit(1)
     if not success:
         sys.exit(1)
     
@@ -106,7 +107,8 @@ def cmd_search(args):
     print(f"Collection: {stats['collection_name']} ({stats['total_images']} images)\n")
     
     try:
-        results = searcher.search(query, args.top_k)
+        scope = {"root_id": args.root_id} if args.root_id else {}
+        results = searcher.search(query, args.top_k, **scope)
         searcher.display_results(results)
     except Exception as e:
         print(f"[ERROR] Search failed: {e}")
@@ -141,6 +143,50 @@ def cmd_stats(args):
         print(f"  Last indexed: {stats['last_indexed']}")
 
 
+def cmd_folders(args):
+    """Manage saved recursive roots in the selected model's library."""
+    action = args.folder_action or "list"
+    try:
+        if action == "list":
+            print(f"Database: {args.db_path}", flush=True)
+            print(f"Model: {args.model}", flush=True)
+            print("Loading saved folders...", flush=True)
+        if action in {"refresh", "rebuild"}:
+            print(f"Loading model: {args.model}", flush=True)
+        searcher = LocalImageSearch(
+            model_name=args.model,
+            db_path=args.db_path,
+            defer_model=action in {"list", "remove"},
+        )
+        if action == "list":
+            folders = searcher.list_folders()
+            if not folders:
+                print("No folders registered. Run: fern embed <folder>")
+            for folder in folders:
+                last_run = folder.get("last_run") or {}
+                state = last_run.get("status", "not indexed")
+                if folder.get("available") is False:
+                    state += " (unavailable)"
+                print(f"{folder['id']}  {folder['count']:,} assets  {state}")
+                print(f"  {folder['path']}")
+            return
+        if action == "remove":
+            searcher.remove_folder(args.root_id)
+            print("Folder removed from the index. Source files were kept.")
+            return
+        folder = searcher.get_folder(args.root_id)
+        success = searcher.index_images(
+            folder["path"],
+            resume=action != "rebuild",
+            include_media=folder.get("include_media", False),
+        )
+        if not success:
+            sys.exit(1)
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"[ERROR] {error}")
+        sys.exit(1)
+
+
 def cmd_serve(args):
     """Launch the web UI."""
     import torch
@@ -160,8 +206,7 @@ def cmd_serve(args):
         sys.argv.append("--debug")
     if args.model != DEFAULT_MODEL:
         sys.argv.extend(["--model", args.model])
-    if args.db_path != CHROMA_DB_PATH:
-        sys.argv.extend(["--db-path", args.db_path])
+    sys.argv.extend(["--db-path", str(resolve_db_path(args.db_path))])
     if args.port != 5000:
         sys.argv.extend(["--port", str(args.port)])
     if args.host != "127.0.0.1":
@@ -186,6 +231,8 @@ Examples:
   fern search "red car"                   # Search images
   fern search sunset --top-k 20           # Search with more results
   fern stats                              # Show database stats
+  fern folders                            # List saved folders
+  fern folders refresh <id>               # Resume or update a folder
   fern serve                              # Open web UI
   fern serve --port 8080                  # UI on custom port
         """
@@ -204,8 +251,8 @@ Examples:
     )
     parser.add_argument(
         "--db-path",
-        default=CHROMA_DB_PATH,
-        help=f"ChromaDB path (default: {CHROMA_DB_PATH})",
+        default=None,
+        help=f"ChromaDB path (FERN_DB_PATH overrides default: {CHROMA_DB_PATH})",
     )
     parser.add_argument(
         "--list-models",
@@ -227,7 +274,7 @@ Examples:
         "--reindex",
         "-r",
         action="store_true",
-        help="Clear existing collection before indexing",
+        help="Recompute this folder's embeddings; other folders are preserved",
     )
     embed_parser.add_argument(
         "--batch",
@@ -250,6 +297,9 @@ Examples:
         description="Search for images using a text description."
     )
     search_parser.add_argument("query", nargs="+", help="Search query text")
+    search_parser.add_argument(
+        "--folder", dest="root_id", help="Search only this saved folder ID (fern folders)"
+    )
     search_parser.add_argument(
         "--top-k",
         "-k",
@@ -278,6 +328,20 @@ Examples:
         description="Display statistics about the indexed collection."
     )
     stats_parser.set_defaults(func=cmd_stats)
+
+    folders_parser = subparsers.add_parser(
+        "folders", help="List, refresh, rebuild, or remove saved folders"
+    )
+    folder_actions = folders_parser.add_subparsers(dest="folder_action")
+    folder_actions.add_parser("list", help="List folders in this model's library")
+    for action, description in (
+        ("refresh", "Resume indexing and add new or changed files"),
+        ("rebuild", "Recompute embeddings for this folder only"),
+        ("remove", "Remove from the index and keep source files"),
+    ):
+        action_parser = folder_actions.add_parser(action, help=description)
+        action_parser.add_argument("root_id", help="Saved folder ID (fern folders)")
+    folders_parser.set_defaults(func=cmd_folders)
     
     # serve subcommand
     serve_parser = subparsers.add_parser(
@@ -323,6 +387,11 @@ Examples:
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    try:
+        args.db_path = str(resolve_db_path(args.db_path))
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))
     
     args.func(args)
 

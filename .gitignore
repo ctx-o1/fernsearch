@@ -224,3 +224,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local development worktrees and disposable test runs
+/.worktrees/
+/.pytest-tmp*/
+
+# Generated artifacts when switching to the desktop branch
+/node_modules/
+/dist-backend/
+/dist-electron/
+/packaging/desktop-backend/.venv/

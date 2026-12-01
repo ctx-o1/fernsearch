@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import json
 import math
 import os
 import re
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 from dataclasses import replace
+from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from io import BytesIO
@@ -24,7 +26,18 @@ from tqdm import tqdm
 from transformers import AutoModel, AutoProcessor
 
 from fern.diagnostics import configure_transformers_output, debug_enabled
+from fern.folders import (
+    MutationLease,
+    acquire_writer,
+    canonical_path,
+    claim_database,
+    folder_id,
+    path_in_folder,
+    stored_path_in_folder,
+    writer_busy,
+)
 from fern.media import DEFAULT_POLICY, SamplingPolicy, extract_visual_units
+from fern.paths import default_db_path, resolve_db_path
 from fern.reranker import NoOpReranker, Reranker, SearchCandidate
 
 
@@ -44,7 +57,7 @@ AVAILABLE_MODELS = [
 DEFAULT_MODEL = "laion/CLIP-ViT-L-14-laion2B-s32B-b82K"
 
 # ChromaDB settings
-CHROMA_DB_PATH = "./chromadb"
+CHROMA_DB_PATH = str(default_db_path())
 
 
 def _sanitize_collection_name(model_name: str) -> str:
@@ -82,19 +95,23 @@ class LocalImageSearch:
     def __init__(
         self,
         model_name: str = DEFAULT_MODEL,
-        db_path: str = CHROMA_DB_PATH,
+        db_path: str | os.PathLike[str] | None = None,
         reranker: Optional[Reranker] = None,
         media_policy: SamplingPolicy = DEFAULT_POLICY,
+        defer_model: bool = False,
     ):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model_name = (
             model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
         )
-        self.db_path = db_path
+        self.db_path = str(resolve_db_path(db_path))
         self.collection_name = _sanitize_collection_name(self.model_name)
         self.reranker = reranker or NoOpReranker()
         self.media_policy = media_policy
         self._asset_count_cache: Optional[int] = None
+        self._asset_count_revision: Optional[int] = None
+        self.model_ready = False
+        self.model_error: Optional[str] = None
 
         # Progress tracking
         self.is_indexing = False
@@ -104,10 +121,15 @@ class LocalImageSearch:
         self._init_chroma()
 
         # Load model
-        self._load_model()
+        if not defer_model:
+            self._load_model()
+            self.model_ready = True
 
     def _init_chroma(self) -> None:
         """Initialize ChromaDB client and collection for this model."""
+        # A writer lock alone cannot keep separate embedded Chroma processes'
+        # in-memory HNSW segments consistent. Claim before opening the runtime.
+        claim_database(self.db_path)
         self.chroma_client = chromadb.PersistentClient(path=self.db_path)
 
         # Get or create collection for this specific model
@@ -118,6 +140,268 @@ class LocalImageSearch:
                 "description": f"Image embeddings for {self.model_name}",
             },
         )
+
+    def acquire_mutation(self) -> MutationLease:
+        """Reserve this database's only writer before starting background work."""
+        return acquire_writer(self.db_path)
+
+    def release_mutation(self, lease: MutationLease) -> None:
+        lease.release()
+
+    @contextmanager
+    def _mutation(self, lease=None):
+        owned = lease is None
+        lease = self.acquire_mutation() if owned else lease
+        begun = False
+        try:
+            lease.begin(self.db_path)
+            begun = True
+            yield lease
+        finally:
+            if begun:
+                lease.end()
+            if owned:
+                lease.release()
+
+    def _collection_metadata(self) -> dict:
+        # Chroma Collection.metadata is a snapshot. Refresh it so another
+        # process's completed writes are visible before merging metadata.
+        client = getattr(self, "chroma_client", None)
+        if client is not None and hasattr(client, "get_collection"):
+            return dict(client.get_collection(self.collection_name).metadata or {})
+        return dict(self.collection.metadata or {})
+
+    @property
+    def revision(self) -> int:
+        return int(self._collection_metadata().get("revision", 0))
+
+    def _modify_metadata(self, updates: dict, *, bump: bool = False) -> None:
+        metadata = self._collection_metadata()
+        metadata.update(updates)
+        if bump:
+            metadata["revision"] = int(metadata.get("revision", 0)) + 1
+        self.collection.modify(metadata=metadata)
+
+    def _changed(self) -> None:
+        self._asset_count_cache = None
+        self._modify_metadata({}, bump=True)
+
+    def _folder_registry(self) -> list[dict]:
+        raw = self._collection_metadata().get("folders_json", "[]")
+        try:
+            folders = json.loads(str(raw))
+        except (TypeError, ValueError) as error:
+            raise ValueError("Folder registry is unreadable") from error
+        if not isinstance(folders, list) or any(
+            not isinstance(folder, dict) or not folder.get("id") or not folder.get("path")
+            for folder in folders
+        ):
+            raise ValueError("Folder registry is unreadable")
+        return folders
+
+    def _save_folders(self, folders: list[dict], *, bump: bool = False) -> None:
+        self._modify_metadata(
+            {"folders_json": json.dumps(folders, ensure_ascii=True)}, bump=bump
+        )
+
+    def _folder_entry(self, root_id: str) -> dict:
+        for folder in self._folder_registry():
+            if folder["id"] == root_id:
+                return folder
+        raise ValueError(f"Unknown folder: {root_id}")
+
+    def _folder_statistics(self, folders: list[dict]) -> dict:
+        """Count catalog assets and directories without resolving source paths."""
+        metadata = self._collection_metadata()
+        revision = metadata.get("revision")
+        # A missing revision cannot identify changes to a legacy/fake collection.
+        # In particular, an empty result must not become a permanent zero count.
+        key = (
+            id(self.collection), revision,
+            tuple(sorted((folder["id"], folder["path"]) for folder in folders)),
+        )
+        cached = getattr(self, "_folder_stats_cache", None)
+        if revision is not None and cached is not None and cached[0] == key:
+            return cached[1]
+
+        roots = {folder["id"]: folder for folder in folders}
+        assets = {identity: set() for identity in roots}
+        parents = {identity: {} for identity in roots}
+        records = self.collection.get(include=["metadatas"])
+        for item in records.get("metadatas") or []:
+            if not item or not item.get("path"):
+                continue
+            identity = item.get("root_id")
+            folder = roots.get(identity)
+            if folder is None or not stored_path_in_folder(item["path"], folder["path"]):
+                continue
+            path = os.path.normpath(item["path"])
+            normalized = os.path.normcase(path)
+            if normalized in assets[identity]:
+                continue
+            assets[identity].add(normalized)
+            parent = os.path.dirname(path)
+            parent_key = os.path.normcase(parent)
+            group = parents[identity].setdefault(parent_key, [parent, 0])
+            group[1] += 1
+
+        statistics = {}
+        for folder in folders:
+            identity = folder["id"]
+            root = os.path.normpath(folder["path"])
+            root_key = os.path.normcase(root)
+            directories = {root_key: {"path": folder["path"], "count": 0}}
+            # All frames share a source path. All sources in one directory share
+            # its ancestor walk, so filesystem depth is not multiplied by assets.
+            for parent, count in parents[identity].values():
+                while stored_path_in_folder(parent, root):
+                    parent_key = os.path.normcase(parent)
+                    directory = directories.setdefault(
+                        parent_key, {"path": parent, "count": 0}
+                    )
+                    directory["count"] += count
+                    if parent_key == root_key:
+                        break
+                    ancestor = os.path.dirname(parent)
+                    if ancestor == parent:
+                        break
+                    parent = ancestor
+            statistics[identity] = {
+                "count": len(assets[identity]),
+                "directories": sorted(
+                    directories.values(), key=lambda entry: entry["path"].casefold()
+                ),
+            }
+
+        # A writer may have finished a batch while metadata was being read.
+        # Return this snapshot, but cache it only when its revision stayed stable.
+        if revision is not None and self._collection_metadata().get("revision") == revision:
+            self._folder_stats_cache = (key, statistics)
+        return statistics
+
+    def _folder_details(self, folder: dict, statistics=None, busy=None) -> dict:
+        """Combine cached derived counts with the current registry/run state."""
+        if statistics is None:
+            statistics = self._folder_statistics(self._folder_registry())
+        if busy is None:
+            busy = writer_busy(self.db_path)
+        last_run = folder.get("last_run")
+        if last_run and last_run.get("status") == "running" and not busy:
+            last_run = {**last_run, "status": "interrupted"}
+        derived = statistics[folder["id"]]
+        return {
+            **folder,
+            "available": Path(folder["path"]).is_dir(),
+            "last_run": last_run,
+            "count": derived["count"],
+            "directories": [dict(entry) for entry in derived["directories"]],
+        }
+
+    def list_folders(self) -> list[dict]:
+        folders = self._folder_registry()
+        if not folders:
+            return []
+        statistics = self._folder_statistics(folders)
+        busy = writer_busy(self.db_path)
+        result = [self._folder_details(folder, statistics, busy) for folder in folders]
+        return sorted(result, key=lambda folder: folder["path"].casefold())
+
+    def get_folder(self, root_id: str) -> dict:
+        """Look up a saved root without scanning any indexed assets."""
+        return self._folder_entry(root_id)
+
+    def _register_folder(self, path, include_media: bool) -> dict:
+        root = canonical_path(path)
+        if not root.is_dir():
+            raise ValueError(f"Folder is not a readable directory: {root}")
+        # Validate traversal access before persisting a root or touching vectors.
+        with os.scandir(root) as entries:
+            next(entries, None)
+        identity = folder_id(root)
+        folders = self._folder_registry()
+        existing = None
+        for folder in folders:
+            if folder["id"] == identity:
+                existing = folder
+            elif path_in_folder(root, folder["path"]) or path_in_folder(folder["path"], root):
+                raise ValueError(f"Folder overlaps an existing indexed folder: {folder['path']}")
+        if existing is None:
+            existing = {
+                "id": identity, "path": str(root),
+                "include_media": bool(include_media), "last_run": None,
+            }
+            folders.append(existing)
+            self._save_folders(folders, bump=True)
+        elif include_media and not existing.get("include_media", False):
+            existing["include_media"] = True
+            self._save_folders(folders, bump=True)
+
+        # Existing image records predate folder registration. Adopt them without
+        # changing embeddings or claiming records outside this canonical root.
+        records = self.collection.get(include=["metadatas"])
+        ids, metadatas = [], []
+        for unit_id, meta in zip(records.get("ids") or [], records.get("metadatas") or []):
+            if meta and meta.get("path") and not meta.get("root_id") and path_in_folder(meta["path"], root):
+                ids.append(unit_id)
+                metadatas.append({**meta, "root_id": identity})
+        for start in range(0, len(ids), 500):
+            self.collection.update(ids=ids[start:start + 500], metadatas=metadatas[start:start + 500])
+            self._changed()
+        return dict(existing)
+
+    def register_folder(self, path, include_media: bool = False, *, _lease=None) -> dict:
+        with self._mutation(_lease):
+            folder = self._register_folder(path, include_media)
+        return self._folder_details(self.get_folder(folder["id"]))
+
+    def _set_folder_run(self, root_id: str, run: dict) -> None:
+        folders = self._folder_registry()
+        for folder in folders:
+            if folder["id"] == root_id:
+                folder["last_run"] = dict(run)
+                break
+        else:
+            raise ValueError(f"Unknown folder: {root_id}")
+        self._save_folders(folders)
+
+    def _delete_previews(self, metadatas) -> None:
+        if not any(meta and meta.get("preview_path") for meta in metadatas):
+            return
+        preview_root = Path(self.db_path) / "media_previews"
+        current = self.collection.get(include=["metadatas"])
+        sources = {
+            str(canonical_path(meta["path"]))
+            for meta in [*metadatas, *(current.get("metadatas") or [])]
+            if meta and meta.get("path")
+        }
+        for meta in metadatas:
+            if meta and meta.get("preview_path"):
+                preview = canonical_path(str(meta["preview_path"]))
+                if path_in_folder(preview, preview_root) and str(preview) not in sources:
+                    preview.unlink(missing_ok=True)
+
+    def remove_folder(self, root_id: str, *, _lease=None) -> dict:
+        with self._mutation(_lease):
+            folder = self._folder_entry(root_id)
+            records = self.collection.get(where={"root_id": root_id}, include=["metadatas"])
+            ids = records.get("ids") or []
+            if ids:
+                self.collection.delete(ids=ids)
+                self._changed()
+            self._delete_previews(records.get("metadatas") or [])
+            self._save_folders(
+                [entry for entry in self._folder_registry() if entry["id"] != root_id], bump=True
+            )
+            self._asset_count_cache = None
+            return folder
+
+    def _search_scope(self, root_id: Optional[str]) -> tuple[int, dict]:
+        if root_id is None:
+            return self.collection.count(), {}
+        self._folder_entry(root_id)
+        where = {"root_id": root_id}
+        records = self.collection.get(where=where, include=[])
+        return len(records.get("ids") or []), {"where": where}
 
     def _load_model(self) -> None:
         """Load CLIP model and processor using Auto classes."""
@@ -213,178 +497,135 @@ class LocalImageSearch:
         batch_size: int = 16,
         resume: bool = True,
         include_media: bool = False,
+        *,
+        _lease=None,
     ) -> bool:
-        """
-        Index images and store in ChromaDB.
-
-        Args:
-            image_dir: Directory containing images
-            extensions: Tuple of image extensions to index
-            batch_size: Number of images to process at once
-            resume: If True, skip already indexed images
-
-        Returns:
-            True if successful, False otherwise
-        """
-        self.is_indexing = True
-        self.index_progress = {"current": 0, "total": 0, "status": "scanning"}
-
-        try:
-            image_dir = Path(image_dir).expanduser().resolve()
-            if not image_dir.exists():
-                print(f"Error: Directory {image_dir} does not exist")
-                self.is_indexing = False
-                return False
-
-            # Collect images
-            print(f"Scanning {image_dir}...")
-            all_image_paths = []
-            for ext in extensions:
-                all_image_paths.extend(image_dir.rglob(f"*{ext}"))
-                all_image_paths.extend(image_dir.rglob(f"*{ext.upper()}"))
-
-            all_image_paths = sorted(list(set([str(p) for p in all_image_paths])))
-
-            if not all_image_paths:
-                print("No still images found")
-                self.is_indexing = False
-                if include_media:
-                    return self.index_media(
-                        image_dir, batch_size=batch_size, resume=resume
-                    )
-                return False
-
-            # Check for already indexed images
-            indexed_images = self._get_indexed_images() if resume else {}
-            images_to_process = []
-
-            for path in all_image_paths:
-                current_hash = self._get_image_hash(path)
-                if path in indexed_images and indexed_images[path] == current_hash:
-                    continue  # Skip unchanged, already indexed images
-                images_to_process.append(path)
-
-            if resume and indexed_images:
-                skipped = len(all_image_paths) - len(images_to_process)
+        """Refresh one registered folder; force refresh never clears other roots."""
+        if batch_size < 1:
+            raise ValueError("Batch size must be at least 1")
+        with self._mutation(_lease):
+            # Preflight errors propagate before marking a run or writing vectors.
+            root = canonical_path(image_dir)
+            print(f"Scanning {root}...", flush=True)
+            folder = self._register_folder(root, include_media)
+            root = Path(folder["path"])
+            # Owning the only writer proves any older running summary was abandoned.
+            folders = self._folder_registry()
+            interrupted = False
+            for previous in folders:
+                last_run = previous.get("last_run")
+                if last_run and last_run.get("status") == "running":
+                    previous["last_run"] = {**last_run, "status": "interrupted"}
+                    interrupted = True
+            if interrupted:
+                self._save_folders(folders)
+            run = {
+                "status": "running", "started_at": datetime.now().isoformat(),
+                "finished_at": None, "processed": 0, "skipped": 0, "failed": 0,
+            }
+            self._set_folder_run(folder["id"], run)
+            self.is_indexing = True
+            self.index_progress = {"current": 0, "total": 0, "status": "scanning"}
+            try:
+                suffixes = {extension.lower() for extension in extensions}
+                with tqdm(
+                    root.rglob("*"), desc="Scanning", unit="path", dynamic_ncols=True
+                ) as scanning:
+                    paths = sorted({
+                        str(path.resolve()) for path in scanning
+                        if path.is_file() and path.suffix.lower() in suffixes
+                        and path_in_folder(path, root)
+                    })
+                indexed = self._get_indexed_images() if resume else {}
+                pending = []
+                for path in paths:
+                    if indexed.get(path) == self._get_image_hash(path):
+                        run["skipped"] += 1
+                    else:
+                        pending.append(path)
+                self.index_progress = {"current": 0, "total": len(pending), "status": "indexing"}
+                self._set_folder_run(folder["id"], run)
                 print(
-                    f"Found {len(all_image_paths)} images ({skipped} already indexed)"
+                    f"Found {len(paths)} images "
+                    f"({run['skipped']} unchanged, {len(pending)} to index)",
+                    flush=True,
                 )
-            else:
-                print(f"Found {len(images_to_process)} images")
-
-            if not images_to_process:
-                print("All images already indexed")
-                self.index_progress = {
-                    "current": len(all_image_paths),
-                    "total": len(all_image_paths),
-                    "status": "completed",
-                }
+                if not paths:
+                    print("No still images found.", flush=True)
+                elif not pending:
+                    print("All still images already indexed.", flush=True)
+                if pending:
+                    with tqdm(
+                        total=len(pending), desc="Indexing", unit="image",
+                        dynamic_ncols=True,
+                    ) as progress:
+                        for start in range(0, len(pending), batch_size):
+                            batch_paths = pending[start:start + batch_size]
+                            images, valid_paths, valid_hashes = [], [], []
+                            try:
+                                for path in batch_paths:
+                                    try:
+                                        file_hash = self._get_image_hash(path)
+                                        with Image.open(path) as source:
+                                            images.append(source.convert("RGB"))
+                                        valid_paths.append(path)
+                                        valid_hashes.append(file_hash)
+                                    except Exception as error:
+                                        run["failed"] += 1
+                                        tqdm.write(f"Cannot load {path}: {error}", file=sys.stderr)
+                                if images:
+                                    try:
+                                        embeddings = self._encode_images(images, batch_size)
+                                        metadatas = [
+                                            {
+                                                "path": path, "root_id": folder["id"],
+                                                "file_hash": file_hash,
+                                                "indexed_at": datetime.now().isoformat(),
+                                            }
+                                            for path, file_hash in zip(valid_paths, valid_hashes)
+                                        ]
+                                        self.collection.upsert(
+                                            ids=valid_paths, embeddings=embeddings, metadatas=metadatas,
+                                        )
+                                        self._changed()
+                                        run["processed"] += len(valid_paths)
+                                    except Exception as error:
+                                        run["failed"] += len(valid_paths)
+                                        tqdm.write(f"Error processing batch: {error}", file=sys.stderr)
+                            finally:
+                                for image in images:
+                                    image.close()
+                                progress.set_postfix(
+                                    processed=run["processed"], skipped=run["skipped"],
+                                    failed=run["failed"], refresh=False,
+                                )
+                                progress.update(len(batch_paths))
+                            self.index_progress["current"] = start + len(batch_paths)
+                            self._set_folder_run(folder["id"], run)
+                if folder.get("include_media"):
+                    self._index_media_units(root, folder, run, batch_size, resume)
+                run["status"] = "completed_with_errors" if run["failed"] else "completed"
+                run["finished_at"] = datetime.now().isoformat()
+                self._set_folder_run(folder["id"], run)
+                self._modify_metadata({
+                    "last_indexed": run["finished_at"],
+                    "total_images": self.collection.count(),
+                })
+                self.index_progress["status"] = run["status"]
+                print(
+                    f"Indexing complete: {run['processed']} processed, "
+                    f"{run['skipped']} skipped, {run['failed']} failed.",
+                    flush=True,
+                )
+                return run["failed"] == 0
+            except Exception as error:
+                run.update(status="failed", error=str(error), finished_at=datetime.now().isoformat())
+                self._set_folder_run(folder["id"], run)
+                self.index_progress["status"] = "failed"
+                print(f"Indexing error: {error}", flush=True)
+                return False
+            finally:
                 self.is_indexing = False
-                if include_media:
-                    return self.index_media(
-                        image_dir, batch_size=batch_size, resume=resume
-                    )
-                return True
-
-            self.index_progress["total"] = len(images_to_process)
-            self.index_progress["status"] = "indexing"
-
-            # Process images in batches
-            pbar = tqdm(total=len(images_to_process), desc="Indexing")
-            processed_count = 0
-            failed_count = 0
-
-            for i in range(0, len(images_to_process), batch_size):
-                batch_paths = images_to_process[i : i + batch_size]
-                images = []
-                valid_paths = []
-                file_hashes = []
-
-                # Load images
-                for path in batch_paths:
-                    try:
-                        img = Image.open(path).convert("RGB")
-                        images.append(img)
-                        valid_paths.append(path)
-                        file_hashes.append(self._get_image_hash(path))
-                    except Exception as e:
-                        print(f"\n⚠ Cannot load {path}: {e}")
-                        failed_count += 1
-
-                if not images:
-                    pbar.update(len(batch_paths))
-                    continue
-
-                # Generate embeddings
-                try:
-                    inputs = self.processor(
-                        images=images, return_tensors="pt", padding=True
-                    )
-                    inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
-                    with torch.no_grad():
-                        outputs = self.model.get_image_features(**inputs)
-                        features = self._extract_tensor(outputs)
-                        features = self._normalize(features)
-                        embeddings = features.cpu().numpy().astype("float32")
-
-                    # Store in ChromaDB
-                    ids = valid_paths
-                    metadatas = [
-                        {
-                            "path": path,
-                            "file_hash": file_hash,
-                            "indexed_at": datetime.now().isoformat(),
-                        }
-                        for path, file_hash in zip(valid_paths, file_hashes)
-                    ]
-
-                    self.collection.upsert(
-                        ids=ids,
-                        embeddings=embeddings.tolist(),
-                        metadatas=metadatas,
-                    )
-
-                    processed_count += len(valid_paths)
-                    self._asset_count_cache = None
-
-                except Exception as e:
-                    print(f"\n[ERROR] Error processing batch: {e}")
-                    failed_count += len(valid_paths)
-
-                self.index_progress["current"] = i + len(batch_paths)
-                pbar.update(len(batch_paths))
-
-            pbar.close()
-
-            # Update collection metadata
-            current_count = self.collection.count()
-            self.collection.modify(
-                metadata={
-                    "model_name": self.model_name,
-                    "description": f"Image embeddings for {self.model_name}",
-                    "last_indexed": datetime.now().isoformat(),
-                    "total_images": current_count,
-                }
-            )
-
-            self.index_progress["status"] = "completed"
-            self.is_indexing = False
-
-            print(f"✓ Indexed {processed_count} images ({failed_count} failed)")
-            print(f"  Total in database: {current_count} images")
-            media_ok = True
-            if include_media:
-                media_ok = self.index_media(
-                    image_dir, batch_size=batch_size, resume=resume
-                )
-            return failed_count == 0 and media_ok
-
-        except Exception as e:
-            print(f"Indexing error: {e}")
-            self.index_progress["status"] = f"error: {str(e)}"
-            self.is_indexing = False
-            return False
 
     @staticmethod
     def _asset_id(path: str) -> str:
@@ -430,15 +671,16 @@ class LocalImageSearch:
         *,
         batch_size: int = 16,
         resume: bool = True,
+        _lease=None,
     ) -> bool:
-        """Index sampled GIF/video frames while preserving the old asset on failure."""
-        media_dir = Path(media_dir).expanduser().resolve()
-        if not media_dir.is_dir():
-            print(f"Error: Directory {media_dir} does not exist")
-            return False
-        if batch_size < 1:
-            print("Error: Batch size must be at least 1")
-            return False
+        """Refresh only GIF/video assets through the same folder writer."""
+        return self.index_images(
+            media_dir, extensions=(), batch_size=batch_size,
+            resume=resume, include_media=True, _lease=_lease,
+        )
+
+    def _index_media_units(self, media_dir, folder, run, batch_size, resume) -> None:
+        """Publish a complete frame generation before removing the old one."""
         extensions = {
             ".gif",
             ".mp4",
@@ -455,13 +697,14 @@ class LocalImageSearch:
             str(path.resolve())
             for path in media_dir.rglob("*")
             if path.is_file() and path.suffix.lower() in extensions
+            and path_in_folder(path, media_dir)
         )
         if not paths:
-            return True
+            return
 
         indexed: Dict[str, Tuple[str, str]] = {}
         if resume:
-            records = self.collection.get(include=["metadatas"])
+            records = self.collection.get(where={"root_id": folder["id"]}, include=["metadatas"])
             by_path = {}
             for unit_id, meta in zip(
                 records.get("ids") or [], records.get("metadatas") or []
@@ -489,9 +732,8 @@ class LocalImageSearch:
                 try:
                     if stale:
                         self.collection.delete(ids=[unit_id for unit_id, _ in stale])
-                    for _, meta in stale:
-                        if meta.get("preview_path"):
-                            Path(str(meta["preview_path"])).unlink(missing_ok=True)
+                        self._changed()
+                    self._delete_previews([meta for _, meta in stale])
                 except Exception as cleanup_error:
                     print(f"[WARN] Media cleanup retry failed for {path}: {cleanup_error}")
                     continue
@@ -503,16 +745,16 @@ class LocalImageSearch:
             if indexed.get(path)
             != (self._get_image_hash(path), self.media_policy.fingerprint)
         ]
+        run["skipped"] += len(paths) - len(pending)
+        self._set_folder_run(folder["id"], run)
         if not pending:
-            print("All GIF/video assets already indexed")
-            return True
+            return
 
-        self.is_indexing = True
-        self.index_progress = {"current": 0, "total": len(pending), "status": "indexing media"}
+        media_offset = self.index_progress["current"]
+        self.index_progress["total"] += len(pending)
+        self.index_progress["status"] = "indexing media"
         preview_dir = Path(self.db_path).expanduser().resolve() / "media_previews"
         preview_dir.mkdir(parents=True, exist_ok=True)
-        processed = 0
-        failed = 0
 
         for index, path in enumerate(tqdm(pending, desc="Indexing media"), start=1):
             unit_batch = []
@@ -566,6 +808,7 @@ class LocalImageSearch:
                                 "schema_version": 2,
                                 "asset_id": asset_id,
                                 "path": path,
+                                "root_id": folder["id"],
                                 "media_kind": (
                                     "gif"
                                     if Path(path).suffix.lower() == ".gif"
@@ -605,37 +848,43 @@ class LocalImageSearch:
 
                 self.collection.upsert(ids=ids, embeddings=embeddings, metadatas=metadatas)
                 committed = True
-                self._asset_count_cache = None
+                self._changed()
                 try:
                     stale_ids = list(old_ids.difference(ids))
                     if stale_ids:
                         self.collection.delete(ids=stale_ids)
-                    for stale_preview in old_previews.difference(map(str, new_previews)):
-                        Path(stale_preview).unlink(missing_ok=True)
+                        self._changed()
+                    self._delete_previews([
+                        meta for meta in old.get("metadatas") or []
+                        if meta and str(meta.get("preview_path", "")) not in set(map(str, new_previews))
+                    ])
                 except Exception as cleanup_error:
-                    print(f"\n[WARN] Media cleanup deferred for {path}: {cleanup_error}")
-                processed += 1
+                    tqdm.write(
+                        f"[WARN] Media cleanup deferred for {path}: {cleanup_error}",
+                        file=sys.stderr,
+                    )
+                run["processed"] += 1
             except Exception as error:
-                failed += 1
+                run["failed"] += 1
                 if not committed:
                     for preview in new_previews:
                         if str(preview) not in old_previews:
                             preview.unlink(missing_ok=True)
-                print(f"\n[WARN] Cannot index media {path}: {error}")
+                tqdm.write(f"[WARN] Cannot index media {path}: {error}", file=sys.stderr)
             finally:
                 for unit in unit_batch:
                     unit.image.close()
-                self.index_progress["current"] = index
+                self.index_progress["current"] = media_offset + index
+                self._set_folder_run(folder["id"], run)
 
-        self.is_indexing = False
-        self.index_progress["status"] = "completed"
-        print(f"Indexed {processed} GIF/video assets ({failed} failed)")
-        return failed == 0
-
-    def search_candidates(self, query: str, top_k: int = 5) -> List[SearchCandidate]:
+    def search_candidates(
+        self, query: str, top_k: int = 5, root_id: Optional[str] = None
+    ) -> List[SearchCandidate]:
         """Search visual units, collapse them to assets, then optionally rerank."""
-        total_units = self.collection.count()
+        total_units, scope = self._search_scope(root_id)
         if total_units == 0:
+            if root_id is not None:
+                return []
             raise ValueError("No images indexed")
         if top_k < 1:
             return []
@@ -658,6 +907,7 @@ class LocalImageSearch:
                     query_embeddings=query_embedding.tolist(),
                     n_results=query_limit,
                     include=["metadatas", "distances"],
+                    **scope,
                 )
             except Exception as error:
                 raise RuntimeError(f"Search failed: {error}") from error
@@ -744,7 +994,9 @@ class LocalImageSearch:
         exp_value = math.exp(value)
         return exp_value / (1.0 + exp_value)
 
-    def search(self, query: str, top_k: int = 5) -> List[Tuple[str, float]]:
+    def search(
+        self, query: str, top_k: int = 5, root_id: Optional[str] = None
+    ) -> List[Tuple[str, float]]:
         """
         Search images by text query.
 
@@ -764,7 +1016,7 @@ class LocalImageSearch:
                     )
                 ),
             )
-            for candidate in self.search_candidates(query, top_k)
+            for candidate in self.search_candidates(query, top_k, root_id=root_id)
         ]
 
     def search_by_image(
@@ -773,6 +1025,7 @@ class LocalImageSearch:
         image_data: Optional[bytes] = None,
         top_k: int = 5,
         exclude_self: bool = True,
+        root_id: Optional[str] = None,
     ) -> List[Tuple[str, float]]:
         """
         Search images by image query (image-to-image search).
@@ -786,8 +1039,13 @@ class LocalImageSearch:
         Returns:
             List of (path, score) tuples
         """
-        if self.collection.count() == 0:
+        total_units, scope = self._search_scope(root_id)
+        if total_units == 0:
+            if root_id is not None:
+                return []
             raise ValueError("No images indexed")
+        if top_k < 1:
+            return []
 
         if image_path is None and image_data is None:
             raise ValueError("Either image_path or image_data must be provided")
@@ -811,7 +1069,6 @@ class LocalImageSearch:
             raise RuntimeError(f"Failed to encode image: {e}")
 
         try:
-            total_units = self.collection.count()
             query_k = min(total_units, max(top_k, 64))
             paths_and_scores = []
             while True:
@@ -819,6 +1076,7 @@ class LocalImageSearch:
                     query_embeddings=query_embedding.tolist(),
                     n_results=query_k,
                     include=["metadatas", "distances"],
+                    **scope,
                 )
                 paths_and_scores = []
                 seen_paths = set()
@@ -945,36 +1203,46 @@ class LocalImageSearch:
         )
         return duplicate_groups
 
-    def remove_image(self, path: str) -> bool:
-        """Remove every visual unit belonging to one source asset."""
-        try:
-            records = self.collection.get(where={"path": path}, include=["metadatas"])
-            ids = records.get("ids") or []
-            if not ids:
-                return False
-            self.collection.delete(ids=ids)
-            self._asset_count_cache = None
-            for meta in records.get("metadatas") or []:
-                if meta and meta.get("preview_path"):
-                    Path(str(meta["preview_path"])).unlink(missing_ok=True)
-            return True
-        except Exception as e:
-            print(f"Warning: Could not remove {path}: {e}")
+    def _remove_image(self, path: str) -> bool:
+        records = self.collection.get(where={"path": path}, include=["metadatas"])
+        ids = records.get("ids") or []
+        if not ids:
             return False
+        self.collection.delete(ids=ids)
+        self._changed()
+        self._delete_previews(records.get("metadatas") or [])
+        return True
 
-    def remove_images(self, paths: List[str]) -> Tuple[int, List[str]]:
-        """Remove multiple images from the database."""
-        if not paths:
-            return 0, []
+    def remove_image(self, path: str, *, _lease=None) -> bool:
+        """Remove an asset from the index, retaining its source file."""
+        with self._mutation(_lease):
+            try:
+                return self._remove_image(path)
+            except Exception as error:
+                print(f"Warning: Could not remove {path}: {error}")
+                return False
 
-        failed = [path for path in paths if not self.remove_image(path)]
-
-        return len(paths) - len(failed), failed
+    def remove_images(self, paths: List[str], *, _lease=None) -> Tuple[int, List[str]]:
+        """Remove index records under one lease, retaining all source files."""
+        with self._mutation(_lease):
+            failed = []
+            for path in paths:
+                try:
+                    removed = self._remove_image(path)
+                except Exception as error:
+                    print(f"Warning: Could not remove {path}: {error}")
+                    removed = False
+                if not removed:
+                    failed.append(path)
+            return len(paths) - len(failed), failed
 
     def get_stats(self) -> Dict:
         """Get database statistics."""
         unit_count = self.collection.count()
-        metadata = self.collection.metadata or {}
+        metadata = self._collection_metadata()
+        revision = int(metadata.get("revision", 0))
+        if getattr(self, "_asset_count_revision", None) != revision:
+            self._asset_count_cache = None
         if self._asset_count_cache is None:
             records = self.collection.get(include=["metadatas"])
             self._asset_count_cache = len(
@@ -984,6 +1252,7 @@ class LocalImageSearch:
                     if meta and meta.get("path")
                 }
             )
+            self._asset_count_revision = revision
 
         return {
             "total_images": self._asset_count_cache,
@@ -993,22 +1262,28 @@ class LocalImageSearch:
             "last_indexed": metadata.get("last_indexed"),
         }
 
-    def clear_database(self) -> bool:
-        """Clear all images from this model's collection."""
-        try:
-            self.chroma_client.delete_collection(self.collection_name)
-            self.collection = self.chroma_client.create_collection(
-                name=self.collection_name,
-                metadata={
-                    "model_name": self.model_name,
-                    "description": f"Image embeddings for {self.model_name}",
-                },
-            )
-            self._asset_count_cache = 0
-            return True
-        except Exception as e:
-            print(f"Error clearing database: {e}")
-            return False
+    def clear_database(self, *, _lease=None) -> bool:
+        """Clear this model's vectors while retaining its registered folders."""
+        with self._mutation(_lease):
+            try:
+                records = self.collection.get(include=["metadatas"])
+                ids = records.get("ids") or []
+                if ids:
+                    self.collection.delete(ids=ids)
+                    self._changed()
+                self._delete_previews(records.get("metadatas") or [])
+                folders = self._folder_registry()
+                for folder in folders:
+                    folder["last_run"] = None
+                self._modify_metadata({
+                    "folders_json": json.dumps(folders, ensure_ascii=True),
+                    "last_indexed": "", "total_images": 0,
+                }, bump=True)
+                self._asset_count_cache = None
+                return True
+            except Exception as error:
+                print(f"Error clearing database: {error}")
+                return False
 
     def get_image_base64(
         self, image_path: str, max_size: int = 320, quality: int = 85
@@ -1141,7 +1416,9 @@ def main():
         help="List available models and exit",
     )
     parser.add_argument(
-        "--db-path", default=CHROMA_DB_PATH, help="ChromaDB path (default: ./chroma_db)"
+        "--db-path",
+        default=None,
+        help=f"ChromaDB path (FERN_DB_PATH overrides default: {CHROMA_DB_PATH})",
     )
     parser.add_argument(
         "--stats", action="store_true", help="Show database stats and exit"
@@ -1171,11 +1448,6 @@ def main():
         if stats["last_indexed"]:
             print(f"  Last indexed: {stats['last_indexed']}")
         return
-
-    # Clear and reindex if requested
-    if args.reindex and args.embed:
-        print("Clearing existing database...")
-        searcher.clear_database()
 
     # Index images
     if args.embed:

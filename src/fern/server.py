@@ -1,18 +1,21 @@
 """FastAPI server for Fern with a ChromaDB backend."""
 
 import argparse
+import hashlib
 import os
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
+import numpy as np
+from starlette.concurrency import run_in_threadpool
 import uvicorn
 
 import fern
@@ -25,17 +28,51 @@ from fern.embed import (
 )
 from fern.reranker import DEFAULT_MODEL as DEFAULT_RERANKER_MODEL
 from fern.reranker import NoOpReranker, Qwen3VLReranker, SearchCandidate
+from fern.paths import resolve_db_path
+from fern.folders import MutationBusyError, path_in_folder, stored_path_in_folder
 
-app = FastAPI(title="Fern", version="2.0.0")
+def _initialize_search_model(instance):
+    """Prepare inference without blocking access to the indexed library."""
+    try:
+        instance._load_model()
+        if not isinstance(instance.reranker, NoOpReranker):
+            instance.reranker.preload()
+    except Exception as error:
+        instance.model_error = str(error) or type(error).__name__
+        print(f"Fern could not load the AI model: {instance.model_error}", file=sys.stderr)
+    else:
+        instance.model_ready = True
 
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@asynccontextmanager
+async def lifespan(app):
+    if searcher is not None and not searcher.model_ready and not searcher.model_error:
+        threading.Thread(
+            target=_initialize_search_model, args=(searcher,), daemon=True
+        ).start()
+    yield
+
+
+app = FastAPI(title="Fern", version="2.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def browser_security(request: Request, call_next):
+    """Add browser defenses to the local web service."""
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "media-src 'self' blob:; "
+        "connect-src 'self'; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+        "form-action 'self'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 # Templates - check package directory first, then current directory
 PACKAGE_DIR = Path(fern.__file__).parent
@@ -49,6 +86,309 @@ templates = Jinja2Templates(directory=str(templates_dir))
 # Global instance
 searcher: Optional[LocalImageSearch] = None
 model_name: str = DEFAULT_MODEL
+atlas_cache = {
+    "key": None, "points": [], "positions": {}, "point_clusters": {},
+    "clusters": [], "projection": "pca-3d"
+}
+atlas_cache_lock = threading.Lock()
+ATLAS_SCAN_PAGE = 2048
+ATLAS_FIT_SAMPLE = 2048
+
+
+def _normalise_atlas_projection(projection: np.ndarray) -> np.ndarray:
+    """Fit the cloud with one shared scale without clipping or distorting axes."""
+    if not len(projection):
+        return projection
+    radius = np.linalg.norm(projection, axis=1)
+    scale = float(np.percentile(radius, 98))
+    if scale <= 1e-8:
+        return np.zeros_like(projection)
+    return projection / scale
+
+
+def _normalise_rows(matrix: np.ndarray) -> np.ndarray:
+    lengths = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return matrix / np.maximum(lengths, 1e-8)
+
+
+def _fit_cosine_clusters(matrix: np.ndarray, cluster_count: int) -> np.ndarray:
+    """Fit deterministic spherical k-means centers to a representative sample."""
+    matrix = _normalise_rows(matrix.astype(np.float32, copy=False))
+    centers = [matrix[0]]
+    nearest_similarity = matrix @ centers[0]
+    for _ in range(1, cluster_count):
+        next_index = int(np.argmin(nearest_similarity))
+        centers.append(matrix[next_index])
+        nearest_similarity = np.maximum(nearest_similarity, matrix @ centers[-1])
+    centers = np.stack(centers)
+
+    for _ in range(8):
+        assignments = np.argmax(matrix @ centers.T, axis=1)
+        updated = []
+        for cluster in range(cluster_count):
+            members = matrix[assignments == cluster]
+            updated.append(members.mean(axis=0) if len(members) else centers[cluster])
+        next_centers = _normalise_rows(np.stack(updated))
+        if np.allclose(next_centers, centers, atol=1e-5):
+            centers = next_centers
+            break
+        centers = next_centers
+    return centers
+
+
+def _atlas_points():
+    """Return a stable, cached 3D PCA projection of indexed visual embeddings."""
+    with atlas_cache_lock:
+        return _build_atlas_points()
+
+
+def _atlas_snapshot():
+    """Keep the points and their cluster descriptions from the same build."""
+    with atlas_cache_lock:
+        try:
+            points = _build_atlas_points()
+        except MutationBusyError:
+            # Browsing may keep using the last complete map while the same
+            # process indexes. Never read a changing vector segment to rebuild it.
+            identity = (getattr(searcher, "db_path", None), getattr(searcher, "collection_name", None))
+            key = atlas_cache["key"]
+            if key is None or key[:2] != identity or not atlas_cache["points"]:
+                raise
+            points = atlas_cache["points"]
+        return points, atlas_cache["clusters"], atlas_cache["projection"]
+
+
+def _atlas_key(unit_count=None):
+    metadata = searcher.collection.metadata or {}
+    return (
+        getattr(searcher, "db_path", None),
+        getattr(searcher, "collection_name", None),
+        searcher.collection.count() if unit_count is None else unit_count,
+        getattr(searcher, "revision", metadata.get("revision", 0)),
+        metadata.get("last_indexed"),
+    )
+
+
+def _read_atlas_units():
+    """Take a bounded vector snapshot under the shared mutation reservation."""
+    acquire = getattr(searcher, "acquire_mutation", None)
+    lease = acquire() if acquire is not None else None
+    try:
+        unit_count = searcher.collection.count()
+        cache_key = _atlas_key(unit_count)
+        unique = {}
+        for offset in range(0, unit_count, ATLAS_SCAN_PAGE):
+            records = searcher.collection.get(
+                limit=min(ATLAS_SCAN_PAGE, unit_count - offset),
+                offset=offset,
+                include=["embeddings", "metadatas"],
+            )
+            embeddings = records.get("embeddings")
+            record_ids = records.get("ids") or []
+            metadatas = records.get("metadatas") or []
+            if embeddings is None:
+                continue
+            for unit_id, embedding, item in zip(record_ids, embeddings, metadatas):
+                if not item or not item.get("path"):
+                    continue
+                path = str(item["path"])
+                media_kind = str(item.get("media_kind", "image"))
+                representative_rank = -1 if media_kind == "image" else int(item.get("unit_index", 0))
+                previous = unique.get(path)
+                if previous is not None and previous[0] <= representative_rank:
+                    continue
+                unique[path] = (
+                    representative_rank, str(unit_id),
+                    np.asarray(embedding, dtype=np.float32), dict(item),
+                )
+        return cache_key, unique
+    finally:
+        if lease is not None:
+            searcher.release_mutation(lease)
+
+
+def _build_atlas_points():
+    """Build one projection from a consistent, reserved vector snapshot."""
+    if searcher is None:
+        return []
+
+    cache_key = _atlas_key()
+    if atlas_cache["key"] == cache_key:
+        return atlas_cache["points"]
+
+    # Release the database reservation before the CPU-heavy PCA calculation.
+    cache_key, unique = _read_atlas_units()
+
+    if not unique:
+        atlas_cache.update(
+            key=cache_key, points=[], positions={}, point_clusters={},
+            clusters=[], projection="pca-3d"
+        )
+        return []
+
+    paths = sorted(unique, key=lambda path: (path.casefold(), path))
+    if len(paths) > ATLAS_FIT_SAMPLE:
+        fit_paths = sorted(
+            paths,
+            key=lambda path: hashlib.sha256(path.encode("utf-8")).digest(),
+        )[:ATLAS_FIT_SAMPLE]
+        projection_name = "sampled-pca-3d"
+    else:
+        fit_paths = paths
+        projection_name = "pca-3d"
+
+    fit_matrix = np.stack([unique[path][2] for path in fit_paths])
+    cluster_count = min(len(fit_paths), min(10, max(4, round(np.sqrt(len(paths) / 300)))))
+    cluster_centers = _fit_cosine_clusters(fit_matrix, cluster_count)
+    center = fit_matrix.mean(axis=0, keepdims=True)
+    fit_matrix = fit_matrix - center
+    cluster_ids = np.zeros(len(paths), dtype=np.int16)
+    if len(fit_paths) >= 3:
+        _, _, components = np.linalg.svd(fit_matrix, full_matrices=False)
+        dimensions = min(3, components.shape[0])
+        # SVD signs are arbitrary. Fix them to keep the same camera view stable.
+        for axis in range(dimensions):
+            loading = components[axis]
+            pivot = int(np.argmax(np.abs(loading)))
+            if loading[pivot] < 0:
+                components[axis] *= -1
+        components = components[:dimensions]
+        projection = np.zeros((len(paths), 3), dtype=np.float32)
+        for start in range(0, len(paths), ATLAS_SCAN_PAGE):
+            page_paths = paths[start : start + ATLAS_SCAN_PAGE]
+            page_matrix = np.stack([unique[path][2] for path in page_paths])
+            projection[start : start + len(page_paths), :dimensions] = (
+                page_matrix - center
+            ) @ components.T
+            cluster_ids[start : start + len(page_paths)] = np.argmax(
+                _normalise_rows(page_matrix) @ cluster_centers.T,
+                axis=1,
+            )
+    else:
+        projection = np.zeros((len(paths), 3), dtype=np.float32)
+        projection[:, 0] = np.linspace(-0.55, 0.55, len(paths))
+        cluster_ids = np.arange(len(paths), dtype=np.int16)
+    projection = _normalise_atlas_projection(projection)
+
+    points = []
+    for path, position, cluster_id in zip(paths, projection, cluster_ids):
+        unused_rank, unit_id, unused_embedding, item = unique[path]
+        width = int(item.get("width", 0))
+        height = int(item.get("height", 0))
+        version = str(item.get("file_hash", ""))
+        media_kind = str(item.get("media_kind", "image"))
+        unit_id = str(unit_id)
+        asset_id = str(item.get("asset_id", ""))
+        thumbnail_url = (
+            f"/api/preview/{quote(unit_id, safe='')}"
+            if media_kind != "image" and unit_id
+            else f"/api/thumbnail?{urlencode({'path': path, 'v': version, 'size': 384, 'quality': 84})}"
+        )
+        points.append(
+            {
+                "path": path,
+                "root_id": item.get("root_id"),
+                "width": width,
+                "height": height,
+                "media_kind": media_kind,
+                "thumbnail_url": thumbnail_url,
+                "asset_url": (
+                    f"/api/asset/{quote(asset_id, safe='')}"
+                    if media_kind != "image" and asset_id
+                    else f"/api/image?{urlencode({'path': path})}"
+                ),
+                "cluster": int(cluster_id),
+                "position": [round(float(value), 5) for value in position],
+            }
+        )
+
+    cluster_sizes = np.bincount(cluster_ids, minlength=cluster_count)
+    clusters = [
+        {
+            "id": cluster,
+            "label": f"region {cluster + 1:02d}",
+            "count": int(cluster_sizes[cluster]),
+        }
+        for cluster in range(cluster_count)
+    ]
+    atlas_cache.update(
+        # A concurrent write may finish while PCA is being computed. Such a
+        # snapshot can be displayed, but must be rebuilt on the next request.
+        key=cache_key if _atlas_key() == cache_key else None,
+        points=points,
+        positions={point["path"]: point["position"] for point in points},
+        point_clusters={point["path"]: point["cluster"] for point in points},
+        clusters=clusters,
+        projection=projection_name,
+    )
+    return points
+
+
+def require_model_ready():
+    if searcher is None or not searcher.model_ready:
+        error = searcher.model_error if searcher else None
+        detail = (
+            f"AI model could not load: {error}. You can still browse your library."
+            if error
+            else "AI model is still loading. You can browse your library while it loads."
+        )
+        raise HTTPException(status_code=503, detail=detail)
+
+
+def _require_library():
+    if searcher is None:
+        raise HTTPException(status_code=503, detail="Search not initialized")
+    return searcher
+
+
+def _folder_scope(root_id):
+    """Validate a saved root before any inference or scoped record access."""
+    instance = _require_library()
+    if not isinstance(root_id, str) or not root_id:
+        raise HTTPException(status_code=400, detail="Folder ID must be a nonempty string")
+    try:
+        return instance.get_folder(root_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+def _start_folder_index(*, path=None, root_id=None, resume=True, include_media=False):
+    """Reserve the writer before registration and handing work to a thread."""
+    require_model_ready()
+    instance = _require_library()
+    if not isinstance(resume, bool) or not isinstance(include_media, bool):
+        raise HTTPException(status_code=400, detail="Indexing options must be booleans")
+    lease = None
+    try:
+        lease = instance.acquire_mutation()
+        if root_id is not None:
+            folder = _folder_scope(root_id)
+            path = folder["path"]
+            include_media = bool(folder.get("include_media", False))
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("Folder path must be a nonempty string")
+        folder = instance.register_folder(path, include_media=include_media, _lease=lease)
+
+        def run_indexing():
+            try:
+                instance.index_images(
+                    folder["path"], resume=resume, include_media=include_media, _lease=lease
+                )
+            except Exception as error:
+                print(f"Folder indexing failed: {error}", file=sys.stderr)
+            finally:
+                instance.release_mutation(lease)
+
+        threading.Thread(target=run_indexing, daemon=True).start()
+    except Exception as error:
+        if lease is not None:
+            instance.release_mutation(lease)
+        if isinstance(error, MutationBusyError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if isinstance(error, (ValueError, OSError)):
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        raise
+    return {"success": True, "message": "Indexing started", "folder": folder}
 
 
 def format_startup_summary(*, host, port, db_path, searcher, stats, reranker=None):
@@ -80,12 +420,27 @@ def format_startup_summary(*, host, port, db_path, searcher, stats, reranker=Non
     details = "\n".join(
         f"  {label:<{label_width}}  {value}" for label, value in rows
     )
-    return f"Fern is ready\n{details}\n\nPress Ctrl+C to stop."
+    readiness = (
+        "Fern is ready"
+        if searcher.model_ready
+        else "Fern library is ready — AI model loading in the background"
+    )
+    return f"{readiness}\n{details}\n\nPress Ctrl+C to stop."
 
 
 def format_search_results(results):
     """Format search results for API response."""
     formatted = []
+    # Reuse an already-built map without making ordinary search wait for PCA.
+    positions = {}
+    point_clusters = {}
+    if atlas_cache_lock.acquire(blocking=False):
+        try:
+            if atlas_cache["key"] is not None and atlas_cache["key"] == _atlas_key():
+                positions = atlas_cache["positions"]
+                point_clusters = atlas_cache["point_clusters"]
+        finally:
+            atlas_cache_lock.release()
     for result in results:
         if isinstance(result, SearchCandidate):
             path = str(result.path)
@@ -150,6 +505,8 @@ def format_search_results(results):
                 "unit_id": unit_id,
                 "media_kind": media_kind,
                 "matched_at_ms": matched_at_ms,
+                "position": positions.get(path),
+                "cluster": point_clusters.get(path),
             }
         )
     return formatted
@@ -198,6 +555,7 @@ async def api_info():
         "model_name": stats.get("model_name", model_name),
         "collection_name": stats.get("collection_name", ""),
         "model_type": "CLIP",
+        "db_path": getattr(searcher, "db_path", None),
         "total_images": stats.get("total_images", 0),
         "available_models": AVAILABLE_MODELS,
         "default_model": DEFAULT_MODEL,
@@ -222,14 +580,22 @@ async def api_stats():
 @app.post("/search")
 def search(data: dict):
     """Search images by text query."""
+    require_model_ready()
     query = data.get("query", "")
+    root_id = data.get("root_id")
+    if root_id is not None:
+        _folder_scope(root_id)
     top_k = data.get("top_k", 200)
     top_k = min(int(top_k), 500)
 
     start = time.time()
 
     try:
-        results = searcher.search_candidates(query, top_k)
+        results = (
+            searcher.search_candidates(query, top_k, root_id=root_id)
+            if root_id is not None
+            else searcher.search_candidates(query, top_k)
+        )
     except Exception as e:
         print(f"Search error: {e}")
         return {"results": [], "error": str(e)}
@@ -247,16 +613,22 @@ async def search_by_image(
     image_path: Optional[str] = Form(None),
     top_k: int = Form(200),
     exclude_self: str = Form("true"),
+    root_id: Optional[str] = Form(None),
 ):
     """Image-to-image search endpoint."""
+    require_model_ready()
+    if root_id is not None:
+        _folder_scope(root_id)
     start = time.time()
     top_k = min(top_k, 500)
     exclude_self_bool = exclude_self.lower() == "true"
+    scope = {"root_id": root_id} if root_id is not None else {}
 
     try:
         if image_path:
             results = searcher.search_by_image(
-                image_path=image_path, top_k=top_k, exclude_self=exclude_self_bool
+                image_path=image_path, top_k=top_k, exclude_self=exclude_self_bool,
+                **scope,
             )
         elif image:
             image_data = await image.read()
@@ -264,6 +636,7 @@ async def search_by_image(
                 image_data=image_data,
                 top_k=top_k,
                 exclude_self=False,
+                **scope,
             )
         else:
             return {"results": [], "error": "No image provided"}
@@ -335,76 +708,122 @@ async def find_duplicates(data: dict):
         return {"groups": [], "error": str(e)}
 
 
+@app.get("/folders")
+def list_folders():
+    """Browse registered folders even while the AI model is unavailable."""
+    return {"folders": _require_library().list_folders()}
+
+
+@app.post("/folders")
+def add_folder(data: dict):
+    return _start_folder_index(
+        path=data.get("path"), include_media=data.get("include_media", False)
+    )
+
+
+@app.post("/folders/{root_id}/refresh")
+def refresh_folder(root_id: str):
+    return _start_folder_index(root_id=root_id)
+
+
+@app.post("/folders/{root_id}/reindex")
+def rebuild_folder(root_id: str):
+    return _start_folder_index(root_id=root_id, resume=False)
+
+
+@app.delete("/folders/{root_id}")
+def remove_folder(root_id: str):
+    """Remove indexed records and generated previews, preserving source files."""
+    instance = _require_library()
+    _folder_scope(root_id)
+    lease = None
+    try:
+        lease = instance.acquire_mutation()
+        instance.remove_folder(root_id, _lease=lease)
+        return {"success": True}
+    except MutationBusyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    finally:
+        if lease is not None:
+            instance.release_mutation(lease)
+
+
 @app.post("/index")
-async def index_folder(data: dict):
-    """Start indexing a folder."""
-    path = data.get("path", "")
-    resume = data.get("resume", True)
-
-    if searcher.is_indexing:
-        return {"success": False, "error": "Already indexing"}
-
-    def run_indexing():
-        searcher.index_images(path, resume=resume)
-
-    threading.Thread(target=run_indexing, daemon=True).start()
-
-    return {"success": True, "message": "Indexing started"}
+def index_folder(data: dict):
+    """Compatibility alias for registering and refreshing one folder."""
+    return _start_folder_index(
+        path=data.get("path"), resume=data.get("resume", True),
+        include_media=data.get("include_media", False),
+    )
 
 
 @app.post("/reindex")
-async def reindex_folder(data: dict):
-    """Clear database and reindex a folder."""
-    path = data.get("path", "")
-
-    if searcher.is_indexing:
-        return {"success": False, "error": "Already indexing"}
-
-    def run_reindexing():
-        searcher.clear_database()
-        searcher.index_images(path, resume=False)
-
-    threading.Thread(target=run_reindexing, daemon=True).start()
-
-    return {"success": True, "message": "Reindexing started"}
+def reindex_folder(data: dict):
+    """Force fresh embeddings for one folder without clearing other roots."""
+    return _start_folder_index(
+        path=data.get("path"), resume=False,
+        include_media=data.get("include_media", False),
+    )
 
 
 @app.post("/clear")
-async def clear_database():
-    """Clear all images from the database."""
-    if searcher.is_indexing:
-        return {"success": False, "error": "Cannot clear while indexing"}
-
-    success = searcher.clear_database()
-    return {"success": success}
+def clear_database():
+    """Clear indexed records while retaining the registered folders."""
+    instance = _require_library()
+    lease = None
+    try:
+        lease = instance.acquire_mutation()
+        return {"success": instance.clear_database(_lease=lease)}
+    except MutationBusyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    finally:
+        if lease is not None:
+            instance.release_mutation(lease)
 
 
 @app.post("/delete")
-async def delete_images(data: dict):
+def delete_images(data: dict):
     """Delete images from disk and database."""
     paths = data.get("paths", [])
     if not paths:
         return {"deleted": 0, "failed": []}
 
-    failed = []
-    deleted = []
-    for path in paths:
-        try:
-            indexed = searcher.collection.get(
-                where={"path": path}, limit=1, include=[]
+    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+        raise HTTPException(status_code=400, detail="Paths must be a list of strings")
+    instance = _require_library()
+    lease = None
+    try:
+        # Reserve before touching source files, not just before the index update.
+        lease = instance.acquire_mutation()
+        failed = []
+        deleted = []
+        for path in paths:
+            try:
+                indexed = instance.collection.get(
+                    where={"path": path}, limit=1, include=[]
+                )
+                if not indexed or not indexed.get("ids"):
+                    raise ValueError("Path is not indexed")
+                os.remove(path)
+                deleted.append(path)
+            except Exception as error:
+                failed.append({"path": path, "error": str(error)})
+        if deleted:
+            _, index_failures = instance.remove_images(deleted, _lease=lease)
+            failed.extend(
+                {"path": path, "error": "Source removed; index cleanup failed"}
+                for path in index_failures
             )
-            if not indexed or not indexed.get("ids"):
-                raise ValueError("Path is not indexed")
-            os.remove(path)
-            deleted.append(path)
-        except Exception as e:
-            failed.append({"path": path, "error": str(e)})
-
-    # Remove from database
-    if deleted:
-        searcher.remove_images(deleted)
-
-    return {"deleted": len(deleted), "failed": failed}
+        return {"deleted": len(deleted), "failed": failed}
+    except MutationBusyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    finally:
+        if lease is not None:
+            instance.release_mutation(lease)
 
 
 @app.get("/status")
@@ -418,7 +837,79 @@ async def status():
         "loaded": stats.get("total_images", 0),
         "model_name": stats.get("model_name", ""),
         "collection_name": stats.get("collection_name", ""),
+        "model_ready": searcher.model_ready if searcher else False,
+        "model_error": searcher.model_error if searcher else None,
     }
+
+
+@app.get("/api/atlas")
+async def get_embedding_atlas(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(2000, ge=24, le=4000),
+    root_id: Optional[str] = None,
+    directory: Optional[str] = None,
+):
+    """Filter one global projection without changing its coordinates."""
+    _require_library()
+    folder = _folder_scope(root_id) if root_id is not None else None
+    if directory is not None:
+        if folder is None:
+            raise HTTPException(status_code=400, detail="Directory scope requires a folder ID")
+        if not Path(directory).is_absolute():
+            raise HTTPException(status_code=400, detail="Directory scope must be an absolute path")
+        if not path_in_folder(directory, folder["path"]):
+            raise HTTPException(status_code=400, detail="Directory must be inside the selected folder")
+        directory = str(Path(directory).expanduser().resolve())
+    try:
+        points, global_clusters, projection = await run_in_threadpool(_atlas_snapshot)
+        if folder is not None:
+            points = [point for point in points if point.get("root_id") == root_id]
+        if directory is not None:
+            points = [point for point in points if stored_path_in_folder(point["path"], directory)]
+        # Counts describe the visible subset; IDs and geometry remain global.
+        cluster_counts = {}
+        for point in points:
+            cluster = point["cluster"]
+            cluster_counts[cluster] = cluster_counts.get(cluster, 0) + 1
+        clusters = [
+            {**cluster, "count": cluster_counts[cluster["id"]]}
+            for cluster in global_clusters if cluster["id"] in cluster_counts
+        ]
+        total = len(points)
+        page = points[offset : offset + limit]
+        next_offset = offset + len(page)
+        has_more = next_offset < total
+        return {
+            "points": page,
+            "count": len(page),
+            "total": total,
+            "offset": offset,
+            "next_offset": next_offset if has_more else None,
+            "has_more": has_more,
+            "clusters": clusters,
+            "projection": projection,
+            "scope": {"root_id": root_id, "directory": directory},
+            "folder_scope": root_id,
+            "updating": bool(getattr(searcher, "is_indexing", False)),
+        }
+    except MutationBusyError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="The atlas is updating. Wait for folder indexing to finish, then retry.",
+            headers={"Retry-After": "2"},
+        ) from error
+    except Exception as error:
+        print(f"Atlas projection error: {error}")
+        if "error finding id" in str(error).lower():
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Chroma could not read indexed vectors. If CLI indexing ran while "
+                    "this server was open, let indexing finish and restart Fern. "
+                    "No index data has been reset."
+                ),
+            ) from error
+        raise HTTPException(status_code=500, detail="Could not build embedding atlas") from error
 
 
 @app.get("/api/image")
@@ -501,35 +992,43 @@ def get_media_asset(asset_id: str):
 
 
 @app.get("/api/random")
-async def get_random_images(count: int = Query(50)):
+async def get_random_images(
+    count: int = Query(50, ge=1),
+    root_id: Optional[str] = None,
+    directory: Optional[str] = None,
+):
     """Return random images from the loaded index."""
-    stats = searcher.get_stats() if searcher else {}
-    total = stats.get("total_images", 0)
-
-    if total == 0:
-        return {"images": [], "error": "No images indexed"}
-
-    count = min(count, 200, total)
+    _require_library()
+    folder = _folder_scope(root_id) if root_id is not None else None
+    if directory is not None:
+        if folder is None:
+            raise HTTPException(status_code=400, detail="Directory scope requires a folder ID")
+        if not Path(directory).is_absolute():
+            raise HTTPException(status_code=400, detail="Directory scope must be an absolute path")
+        if not path_in_folder(directory, folder["path"]):
+            raise HTTPException(status_code=400, detail="Directory must be inside the selected folder")
+        directory = str(Path(directory).expanduser().resolve())
 
     try:
-        # Get random sample using ChromaDB's get with random IDs
+        # Sample scoped metadata without loading vectors or projecting the atlas.
         import random
 
         result = searcher.collection.get(
             include=["metadatas"],
+            **({"where": {"root_id": root_id}} if root_id is not None else {}),
         )
-
-        if not result or not result.get("ids"):
-            return {"images": [], "error": "No images found"}
 
         stills = [
             meta
-            for meta in (result.get("metadatas") or [])
+            for meta in ((result or {}).get("metadatas") or [])
             if meta
+            and meta.get("path")
             and meta.get("media_kind", "image") == "image"
             and not meta.get("preview_path")
+            and (directory is None or stored_path_in_folder(meta["path"], directory))
         ]
-        selected = random.sample(stills, min(count, len(stills)))
+        total = len(stills)
+        selected = random.sample(stills, min(count, 200, total))
 
         images = []
         for meta in selected:
@@ -541,20 +1040,21 @@ async def get_random_images(count: int = Query(50)):
             height = int(meta.get("height", 0))
             if width <= 0 or height <= 0:
                 width, height = searcher.get_image_dimensions(path, version)
+            thumbnail_query = urlencode(
+                {
+                    "path": path,
+                    "v": version,
+                    "size": 640,
+                    "quality": 90,
+                }
+            )
             images.append(
                 {
                     "path": path,
                     "width": width,
                     "height": height,
                     "media_kind": "image",
-                    "thumbnail_url": (
-                        f"/api/thumbnail?{urlencode({
-                            'path': path,
-                            'v': version,
-                            'size': 640,
-                            'quality': 90,
-                        })}"
-                    ),
+                    "thumbnail_url": f"/api/thumbnail?{thumbnail_query}",
                     "asset_url": f"/api/image?{urlencode({'path': path})}",
                 }
             )
@@ -590,7 +1090,9 @@ def main():
     )
 
     parser.add_argument(
-        "--db-path", default=CHROMA_DB_PATH, help="ChromaDB path"
+        "--db-path",
+        default=None,
+        help=f"ChromaDB path (FERN_DB_PATH overrides default: {CHROMA_DB_PATH})",
     )
     parser.add_argument(
         "--list-models",
@@ -603,7 +1105,7 @@ def main():
         nargs="?",
         const=DEFAULT_RERANKER_MODEL,
         help=(
-            "Enable multimodal reranking and require it to load before serving "
+            "Enable multimodal reranking and load it before enabling search "
             f"(default: {DEFAULT_RERANKER_MODEL})"
         ),
     )
@@ -626,6 +1128,11 @@ def main():
         print()
         return
 
+    try:
+        args.db_path = str(resolve_db_path(args.db_path))
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))
+
     model_name = args.model
 
     print("Starting Fern…", flush=True)
@@ -647,13 +1154,8 @@ def main():
             model_name=args.model,
             db_path=args.db_path,
             reranker=reranker,
+            defer_model=True,
         )
-        if reranker is not None:
-            if debug_enabled():
-                print("Loading reranker...")
-            reranker.preload()
-            if debug_enabled():
-                print("[OK] Reranker model loaded")
 
         stats = searcher.get_stats()
 
@@ -682,6 +1184,7 @@ def main():
         port=args.port,
         log_level="warning",
         access_log=False,
+        lifespan="on",
     )
 
 
