@@ -82,7 +82,7 @@ function harness() {
     toast(message) { assert.fail(message); },
   });
   functions(ctx, "randomFieldView");
-  for (const name of ["state", "layouts", "gridLazy"]) {
+  for (const name of ["state", "layouts", "homeLayouts", "gridLazy"]) {
     const declaration = lines.find(line => new RegExp(`^\\s*const ${name}=`).test(line));
     assert.ok(declaration, `Missing ${name}`);
     vm.runInContext(declaration.replace(`const ${name}=`, `globalThis.${name}=`).replace(/\{\{[\s\S]*?\}\}/g, "0"), ctx);
@@ -113,8 +113,9 @@ test("random home requests its folder and subfolder without building Atlas", asy
   await ctx.loadHome();
 
   assert.deepEqual(requests, ["/api/random"]);
-  assert.equal(ctx.state.homeLayout, "composition");
-  assert.equal(ctx.state.searchLayout, "composition");
+  assert.equal(ctx.state.homeLayout, "drift");
+  assert.equal(ctx.state.searchLayout, "drift");
+  assert.equal(ctx.el.layout.textContent, "layout / drift");
   assert.equal(ctx.state.atlasActive, false);
   assert.equal(ctx.state.items, sample);
   assert.equal(ctx.state.homeItems, sample);
@@ -243,18 +244,43 @@ test("an Atlas response arriving after returning to images cannot replace the ra
 
 test("gallery layout cycling stays separate from the Atlas toggle", () => {
   const ctx = harness();
-  for (const mode of ["home", "text", "image"]) {
+
+  ctx.state.mode = "home";
+  ctx.state.homeLayout = "drift";
+  for (const [expected, label] of [
+    ["composition", "layout / composition"],
+    ["fixed-grid", "layout / grid"],
+    ["drift", "layout / drift"],
+  ]) {
+    ctx.cycleLayout();
+    assert.equal(ctx.activeLayout(), expected);
+    assert.equal(ctx.state.homeLayout, expected);
+    assert.equal(ctx.el.layout.textContent, label);
+    assert.equal(ctx.state.atlasActive, false);
+  }
+  ctx.state.atlasActive = true;
+  ctx.cycleLayout();
+  assert.equal(ctx.state.homeLayout, "drift", "Layout shortcuts should leave the underlying gallery unchanged in Atlas");
+  assert.equal(ctx.activeLayout(), "field");
+  ctx.state.atlasActive = false;
+
+  for (const mode of ["text", "image"]) {
     ctx.state.mode = mode;
-    const key = mode === "home" ? "homeLayout" : "searchLayout";
-    ctx.state[key] = "composition";
-    for (const expected of ["fixed-grid", "composition", "fixed-grid", "composition"]) {
+    ctx.state.searchLayout = "drift";
+    for (const [expected, label] of [
+      ["composition", "layout / composition"],
+      ["fixed-grid", "layout / grid"],
+      ["drift", "layout / drift"],
+    ]) {
       ctx.cycleLayout();
       assert.equal(ctx.activeLayout(), expected);
+      assert.equal(ctx.state.searchLayout, expected);
+      assert.equal(ctx.el.layout.textContent, label);
       assert.equal(ctx.state.atlasActive, false);
     }
     ctx.state.atlasActive = true;
     ctx.cycleLayout();
-    assert.equal(ctx.state[key], "composition", "Layout shortcuts should leave the underlying gallery unchanged in Atlas");
+    assert.equal(ctx.state.searchLayout, "drift", "Layout shortcuts should leave the underlying gallery unchanged in Atlas");
     assert.equal(ctx.activeLayout(), "field");
     ctx.state.atlasActive = false;
   }
@@ -844,6 +870,7 @@ test("startImageTransition respects prefers-reduced-motion and cancel cleans up 
     originSrc: "/api/image?path=%2Fphotos%2Fsunlit.jpg",
   }), true);
   ctx.state.mode = "image";
+  ctx.state.searchLayout = "composition";
   ctx.state.token = 3;
   const anchorMedia = node("div");
   anchorMedia.getBoundingClientRect = () => ({ left: 400, top: 150, width: 300, height: 225 });
@@ -907,4 +934,578 @@ test("activateItem extracts origin geometry and source from a clicked gallery ca
     originRatio: 1.5,
     originSrc: "/api/thumbnail?path=%2Fphotos%2Fsunlit.jpg",
   });
+});
+
+function wallHarness() {
+  const ctx = harness();
+  let reducedMotion = false;
+  let now = 1000;
+  let nextFrameId = 1;
+  const frames = new Map();
+  const cancelledFrames = [];
+  const capturedPointers = new Set();
+  const docListeners = {};
+  const activated = [];
+  let fieldRenders = 0;
+
+  ctx.innerWidth = 1200;
+  ctx.innerHeight = 800;
+  ctx.document.body = node("body");
+  ctx.document.hidden = false;
+  ctx.document.addEventListener = (type, fn) => {
+    (docListeners[type] ||= []).push(fn);
+  };
+  ctx.document.dispatch = (type, event = {}) => {
+    for (const fn of docListeners[type] || []) fn(event);
+  };
+  ctx.el.lightbox.open = false;
+  ctx.matchMedia = query => ({ matches: query === "(prefers-reduced-motion: reduce)" && reducedMotion });
+  ctx.performance = { now: () => now };
+  ctx.requestAnimationFrame = fn => {
+    const id = nextFrameId++;
+    frames.set(id, fn);
+    return id;
+  };
+  ctx.cancelAnimationFrame = id => {
+    cancelledFrames.push(id);
+    frames.delete(id);
+  };
+  ctx.renderField = () => { fieldRenders++; };
+  ctx.activateItem = (item, index, event) => { activated.push({ item, index, event }); };
+
+  const stage = node("div");
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: ctx.innerWidth, height: ctx.innerHeight });
+  stage.setPointerCapture = id => { capturedPointers.add(id); };
+  stage.hasPointerCapture = id => capturedPointers.has(id);
+  stage.releasePointerCapture = id => { capturedPointers.delete(id); };
+  ctx.wallUI = { stage, camera: node("div"), meta: node("div") };
+
+  for (const name of ["stageState", "wall"]) {
+    const decl = lines.find(line => new RegExp(`^\\s*const ${name}=`).test(line));
+    assert.ok(decl, `Missing ${name}`);
+    vm.runInContext(decl.replace(`const ${name}=`, `globalThis.${name}=`), ctx);
+  }
+
+  functions(ctx, "basename", "source", "aspectRatio", "placeCard", "cardConfidence", "cardFor", "updatePager",
+    "changePage", "stopGridLazy", "wallWrap", "wallSmooth", "wallSpring", "wallCanRun", "stopWall",
+    "updateWallMeta", "sizeWall", "layoutWall", "tickWall", "startWall", "renderWall",
+    "bindWall", "renderInitial");
+
+  return {
+    ctx,
+    frames,
+    cancelledFrames,
+    capturedPointers,
+    activated,
+    getFieldRenders: () => fieldRenders,
+    getNow: () => now,
+    advanceTime(ms) { now += ms; },
+    setReducedMotion(value) { reducedMotion = value; },
+    stepFrame(dt = 16) {
+      now += dt;
+      const entries = [...frames.entries()];
+      frames.clear();
+      for (const [, fn] of entries) fn(now);
+    },
+  };
+}
+
+test("wall math helpers, drift pageSize, and renderWall 3D depth layout", () => {
+  const { ctx } = wallHarness();
+
+  // wallWrap toroidal wrap-around into [-span/2, span/2)
+  assert.equal(ctx.wallWrap(0, 100), 0);
+  assert.equal(ctx.wallWrap(60, 100), -40);
+  assert.equal(ctx.wallWrap(-60, 100), 40);
+  assert.equal(ctx.wallWrap(150, 100), -50);
+  assert.equal(ctx.wallWrap(25, 0), 25);
+
+  // wallSmooth exponential smoothing
+  assert.equal(ctx.wallSmooth(10, 20, 5, 0), 10);
+  assert.equal(ctx.wallSmooth(10, 20, 5, -0.01), 10);
+  const smoothed = ctx.wallSmooth(0, 10, 5, 0.1);
+  assert.ok(Math.abs(smoothed - 10 * (1 - Math.exp(-0.5))) < 1e-9);
+
+  // wallSpring critically-damped integration with dt clamping
+  const spring = { v: 0, d: 0 };
+  assert.equal(ctx.wallSpring(spring, 10, 100, 16, 0), 0);
+  assert.equal(spring.d, 0);
+  const afterStep = ctx.wallSpring(spring, 10, 100, 16, 0.016);
+  assert.ok(afterStep > 0 && afterStep < 10);
+  assert.ok(spring.d > 0);
+  const clampedA = { v: 0, d: 0 };
+  const clampedB = { v: 0, d: 0 };
+  assert.equal(ctx.wallSpring(clampedA, 10, 100, 16, 0.5), ctx.wallSpring(clampedB, 10, 100, 16, 0.04));
+
+  const sample = Array.from({ length: 48 }, (_, index) => ({
+    path: `/photos/home-${index}.jpg`,
+    thumbnail_url: `/api/thumbnail?path=home-${index}.jpg`,
+    asset_url: `/api/image?path=home-${index}.jpg`,
+  }));
+  Object.assign(ctx.state, { mode: "home", homeLayout: "drift", items: sample, homeItems: sample, atlasActive: false });
+
+  ctx.innerWidth = 1200;
+  assert.equal(ctx.pageSize(), 36);
+  ctx.innerWidth = 600;
+  assert.equal(ctx.pageSize(), 16);
+
+  // Desktop 6x6 3-plane spatial wall
+  ctx.innerWidth = 1200;
+  ctx.state.displayItems = ctx.currentPageItems();
+  assert.equal(ctx.state.displayItems.length, 36);
+  ctx.renderWall();
+
+  assert.equal(ctx.wallUI.stage.hidden, false);
+  assert.equal(ctx.wallUI.camera.children.length, 36);
+  assert.equal(ctx.wall.nCols, 6);
+  assert.equal(ctx.wall.nRows, 6);
+  assert.equal(ctx.wall.mobile, false);
+  assert.deepEqual(
+    [...new Set(Array.from(ctx.wall.cols, col => col.zPlane))].sort((a, b) => a - b),
+    [-62, 0, 62],
+  );
+  assert.deepEqual(Array.from(ctx.wall.cols, col => col.dir), [-1, 1, -1, 1, -1, 1]);
+  assert.match(
+    ctx.wallUI.camera.style.transform,
+    /^translate3d\(0,0,-?\d+\.\dpx\) rotateX\(-?\d+\.\d{2}deg\) rotateY\(-?\d+\.\d{2}deg\) rotateZ\(-?\d+\.\d{2}deg\)$/,
+  );
+  for (const card of ctx.wallUI.camera.children) {
+    assert.ok(card.className.split(" ").includes("wall-card"));
+    assert.match(
+      card.style.transform,
+      /^translate3d\(-?\d+\.\dpx,-?\d+\.\dpx,-?\d+\.\dpx\) rotateX\(-?\d+\.\d{2}deg\) rotateY\(-?\d+\.\d{2}deg\) scale\(\d+\.\d{4}\)$/,
+    );
+  }
+  assert.match(ctx.wallUI.meta.textContent, /^\d{2} \/ 36  ·  home-\d+\.jpg$/);
+
+  // Mobile 4x4 spatial wall
+  ctx.innerWidth = 600;
+  ctx.state.displayItems = ctx.currentPageItems();
+  assert.equal(ctx.state.displayItems.length, 16);
+  ctx.renderWall();
+
+  assert.equal(ctx.wallUI.camera.children.length, 16);
+  assert.equal(ctx.wall.nCols, 4);
+  assert.equal(ctx.wall.nRows, 4);
+  assert.equal(ctx.wall.mobile, true);
+  assert.equal(ctx.wall.repelR, 0);
+  assert.match(ctx.wallUI.meta.textContent, /^\d{2} \/ 16  ·  home-\d+\.jpg$/);
+});
+
+test("wallCanRun pause gates, stopWall cleanup, and renderInitial layout switching", () => {
+  const { ctx, cancelledFrames, capturedPointers, getFieldRenders, stepFrame } = wallHarness();
+  const sample = Array.from({ length: 40 }, (_, index) => ({
+    path: `/photos/gate-${index}.jpg`,
+    thumbnail_url: `/api/thumbnail?path=gate-${index}.jpg`,
+    asset_url: `/api/image?path=gate-${index}.jpg`,
+  }));
+  Object.assign(ctx.state, { mode: "home", homeLayout: "drift", items: sample, homeItems: sample, atlasActive: false });
+
+  ctx.bindWall();
+  ctx.renderInitial();
+  assert.equal(ctx.wallCanRun(), true);
+
+  // Pause gates: FLIP transition, lightbox, drawer, hidden tab, hidden stage, and off-layout
+  ctx.stageState.active = true;
+  assert.equal(ctx.wallCanRun(), false);
+  ctx.stageState.active = false;
+  assert.equal(ctx.wallCanRun(), true);
+
+  ctx.el.lightbox.open = true;
+  assert.equal(ctx.wallCanRun(), false);
+  ctx.el.lightbox.open = false;
+  assert.equal(ctx.wallCanRun(), true);
+
+  ctx.el.drawer.classList.add("open");
+  assert.equal(ctx.wallCanRun(), false);
+  stepFrame(16);
+  assert.equal(ctx.wall.frame, 0, "tickWall must self-halt when a pause gate activates");
+  ctx.el.drawer.classList.remove("open");
+  assert.equal(ctx.wallCanRun(), true);
+  ctx.startWall();
+  assert.ok(ctx.wall.frame > 0);
+
+  ctx.document.hidden = true;
+  assert.equal(ctx.wallCanRun(), false);
+  ctx.document.hidden = false;
+  assert.equal(ctx.wallCanRun(), true);
+
+  ctx.state.homeLayout = "composition";
+  assert.equal(ctx.wallCanRun(), false);
+  ctx.state.homeLayout = "drift";
+  assert.equal(ctx.wallCanRun(), true);
+
+  ctx.state.atlasActive = true;
+  assert.equal(ctx.wallCanRun(), false);
+  ctx.state.atlasActive = false;
+  assert.equal(ctx.wallCanRun(), true);
+
+  // stopWall cancels pending animation frame and releases drag/capture/hover state
+  ctx.wallUI.stage.dispatch("pointerdown", { button: 0, pointerId: 9, pointerType: "mouse", clientX: 300, clientY: 300 });
+  ctx.wallUI.stage.dispatch("pointermove", { pointerId: 9, pointerType: "mouse", clientX: 360, clientY: 300 });
+  ctx.wall.hover = 2;
+  const pendingFrame = ctx.wall.frame;
+  assert.ok(pendingFrame > 0);
+  assert.equal(capturedPointers.has(9), true);
+  assert.equal(ctx.wallUI.stage.classList.contains("dragging"), true);
+
+  ctx.stopWall();
+  assert.ok(cancelledFrames.includes(pendingFrame));
+  assert.equal(ctx.wall.frame, 0);
+  assert.equal(ctx.wall.lastTime, 0);
+  assert.equal(ctx.wall.drag, null);
+  assert.equal(ctx.wall.hover, -1);
+  assert.equal(capturedPointers.has(9), false);
+  assert.equal(ctx.wallUI.stage.classList.contains("dragging"), false);
+
+  // Switching away via renderInitial hides #wallStage and stops the wall cleanly
+  for (const target of ["composition", "fixed-grid", "field"]) {
+    ctx.state.atlasActive = false;
+    ctx.state.homeLayout = "drift";
+    ctx.renderInitial();
+    assert.equal(ctx.wallUI.stage.hidden, false);
+    assert.ok(ctx.wall.frame > 0);
+    ctx.wall.hover = 3;
+    const frameBeforeSwitch = ctx.wall.frame;
+
+    if (target === "field") ctx.state.atlasActive = true;
+    else ctx.state.homeLayout = target;
+
+    ctx.renderInitial();
+    assert.equal(ctx.wallUI.stage.hidden, true);
+    assert.ok(cancelledFrames.includes(frameBeforeSwitch));
+    assert.equal(ctx.wall.frame, 0);
+    assert.equal(ctx.wall.drag, null);
+    assert.equal(ctx.wall.hover, -1);
+    if (target === "field") assert.equal(getFieldRenders(), 1);
+    else assert.ok(ctx.el.gallery.children.length > 0);
+  }
+});
+
+test("bindWall wheel pan, ctrlKey Z-zoom, drag/click physics, hover time-dilation, and reduced motion", () => {
+  const { ctx, capturedPointers, activated, getNow, advanceTime, setReducedMotion, stepFrame } = wallHarness();
+  const sample = Array.from({ length: 40 }, (_, index) => ({
+    path: `/photos/reel-${index}.jpg`,
+    thumbnail_url: `/api/thumbnail?path=reel-${index}.jpg`,
+    asset_url: `/api/image?path=reel-${index}.jpg`,
+  }));
+  Object.assign(ctx.state, { mode: "home", homeLayout: "drift", items: sample, homeItems: sample, atlasActive: false });
+
+  ctx.bindWall();
+  ctx.renderInitial();
+  assert.equal(ctx.wallUI.stage.hidden, false);
+  assert.ok(ctx.wall.frame > 0);
+
+  // Wheel pan injects 2D surge velocity and damps across frames
+  let wheelPrevented = false;
+  ctx.wallUI.stage.dispatch("wheel", {
+    deltaX: 40,
+    deltaY: 120,
+    deltaMode: 0,
+    ctrlKey: false,
+    preventDefault() { wheelPrevented = true; },
+  });
+  assert.equal(wheelPrevented, true);
+  assert.ok(ctx.wall.vx < 0);
+  assert.ok(ctx.wall.vy < 0);
+  const initialVx = ctx.wall.vx;
+  const initialVy = ctx.wall.vy;
+  const camXBefore = ctx.wall.camX;
+  const camYBefore = ctx.wall.camY;
+  stepFrame(16);
+  assert.notEqual(ctx.wall.camX, camXBefore);
+  assert.notEqual(ctx.wall.camY, camYBefore);
+  assert.ok(Math.abs(ctx.wall.vx) < Math.abs(initialVx));
+  assert.ok(Math.abs(ctx.wall.vy) < Math.abs(initialVy));
+
+  // Ctrl+wheel adjusts camera targetZ depth without adding pan velocity
+  ctx.wall.vx = 0;
+  ctx.wall.vy = 0;
+  const targetZBefore = ctx.wall.cam.targetZ;
+  let zoomPrevented = false;
+  ctx.wallUI.stage.dispatch("wheel", {
+    deltaX: 0,
+    deltaY: -120,
+    deltaMode: 0,
+    ctrlKey: true,
+    preventDefault() { zoomPrevented = true; },
+  });
+  assert.equal(zoomPrevented, true);
+  assert.ok(ctx.wall.cam.targetZ > targetZBefore, "Ctrl+wheel up should zoom camera targetZ forward");
+  assert.equal(ctx.wall.vx, 0);
+  assert.equal(ctx.wall.vy, 0);
+  stepFrame(16);
+  assert.ok(ctx.wall.cam.z.v > 0);
+
+  // Drag threshold (>5px), pointer capture, release inertia, and post-drag click suppression
+  ctx.wall.cam.targetZ = 0;
+  const camXBeforeDrag = ctx.wall.camX;
+  const camYBeforeDrag = ctx.wall.camY;
+  ctx.wallUI.stage.dispatch("pointerdown", { button: 0, pointerId: 7, pointerType: "mouse", clientX: 400, clientY: 400 });
+  assert.ok(ctx.wall.drag);
+  assert.equal(ctx.wall.drag.moved, false);
+  assert.equal(capturedPointers.has(7), false);
+  assert.equal(ctx.wallUI.stage.classList.contains("dragging"), true);
+
+  // Sub-threshold movement does not capture pointer or pan
+  ctx.wallUI.stage.dispatch("pointermove", { pointerId: 7, pointerType: "mouse", clientX: 403, clientY: 402 });
+  assert.equal(ctx.wall.drag.moved, false);
+  assert.equal(capturedPointers.has(7), false);
+
+  advanceTime(16);
+  ctx.wallUI.stage.dispatch("pointermove", { pointerId: 7, pointerType: "mouse", clientX: 490, clientY: 320 });
+  assert.equal(ctx.wall.drag.moved, true);
+  assert.equal(capturedPointers.has(7), true);
+  assert.notEqual(ctx.wall.camX, camXBeforeDrag);
+  assert.notEqual(ctx.wall.camY, camYBeforeDrag);
+
+  ctx.wallUI.stage.dispatch("pointerup", { pointerId: 7 });
+  assert.equal(capturedPointers.has(7), false);
+  assert.equal(ctx.wallUI.stage.classList.contains("dragging"), false);
+  assert.equal(ctx.wall.drag, null);
+  assert.ok(ctx.wall.vx > 0);
+  assert.ok(ctx.wall.vy < 0);
+  assert.ok(ctx.wall.suppressClickUntil > getNow());
+
+  const firstOpenBtn = ctx.wallUI.camera.children[0].children.find(child => child.className === "card-open");
+  firstOpenBtn.dispatch("click", {});
+  assert.equal(activated.length, 0);
+  advanceTime(100);
+  firstOpenBtn.dispatch("click", {});
+  assert.equal(activated.length, 1);
+  assert.equal(activated[0].item.path, sample[0].path);
+
+  // Hover updates metadata and triggers bullet-time dilation on hovered vs neighboring columns
+  const hoveredCard = ctx.wallUI.camera.children[2];
+  hoveredCard.dispatch("pointerenter", { pointerType: "mouse" });
+  assert.equal(ctx.wall.hover, 2);
+  assert.equal(ctx.wallUI.meta.textContent, "03 / 36  ·  reel-2.jpg");
+  for (let i = 0; i < 6; i++) stepFrame(16);
+  assert.ok(ctx.wall.cols[2].driftScale < ctx.wall.cols[0].driftScale);
+  assert.ok(ctx.wall.cols[0].driftScale < 0.9);
+  hoveredCard.dispatch("pointerleave");
+  assert.equal(ctx.wall.hover, -1);
+
+  // Reduced motion: wheel pans directly without momentum and tickWall stops without ambient drift
+  setReducedMotion(true);
+  ctx.wall.vx = 0;
+  ctx.wall.vy = 0;
+  const reducedCamX = ctx.wall.camX;
+  const reducedCamY = ctx.wall.camY;
+  const offsetsBefore = Array.from(ctx.wall.cols, col => col.offset);
+  ctx.wallUI.stage.dispatch("wheel", { deltaX: 50, deltaY: -80, deltaMode: 0, ctrlKey: false, preventDefault() {} });
+  assert.notEqual(ctx.wall.camX, reducedCamX);
+  assert.notEqual(ctx.wall.camY, reducedCamY);
+  assert.equal(ctx.wall.vx, 0);
+  assert.equal(ctx.wall.vy, 0);
+
+  ctx.startWall();
+  stepFrame(16);
+  assert.equal(ctx.wall.frame, 0);
+  assert.deepEqual(Array.from(ctx.wall.cols, col => col.offset), offsetsBefore);
+});
+
+test("search Drift handles pageSize, hidden pager, anchor centering, metadata formatting, and wall FLIP settle", () => {
+  const { ctx } = wallHarness();
+  const results = Array.from({ length: 50 }, (_, index) => ({
+    path: index === 0 ? "/photos/file.jpg" : `/photos/result-${index}.jpg`,
+    score: index === 0 ? 0.318 : Math.max(0.1, 0.3 - index * 0.004),
+    thumbnail_url: `/api/thumbnail?path=result-${index}.jpg`,
+    asset_url: `/api/image?path=result-${index}.jpg`,
+  }));
+  const anchor = {
+    path: "/photos/ref.jpg",
+    thumbnail_url: "/api/thumbnail?path=ref.jpg",
+    asset_url: "/api/image?path=ref.jpg",
+    _anchor: true,
+  };
+
+  // Text search Drift: pageSize 36 desktop / 16 mobile, hidden pager, no-op changePage, centered card 0, score meta
+  Object.assign(ctx.state, { mode: "text", searchLayout: "drift", items: results, anchor: null, page: 0, atlasActive: false });
+  ctx.innerWidth = 1200;
+  assert.equal(ctx.pageSize(), 36);
+  ctx.innerWidth = 600;
+  assert.equal(ctx.pageSize(), 16);
+
+  ctx.innerWidth = 1200;
+  ctx.pageUI.root.hidden = false;
+  ctx.renderInitial();
+  assert.equal(ctx.pageUI.root.hidden, true);
+  ctx.changePage(1);
+  assert.equal(ctx.state.page, 0);
+  assert.equal(ctx.wallUI.camera.children.length, 36);
+  assert.equal(ctx.wall.centerIndex, 0);
+  assert.ok(ctx.wallUI.camera.children[0].style.transform.startsWith("translate3d(0.0px,0.0px,"));
+  assert.equal(ctx.wallUI.meta.textContent, "#01  ·  31.8%  ·  file.jpg");
+
+  // Image search Drift: pageSize 35 desktop / 15 mobile (+ anchor), .anchor class, zero anchor jitter, query meta
+  const imageResults = results.map((item, index) => (index === 0 ? { ...item, path: "/photos/match.jpg", score: 0.876 } : item));
+  Object.assign(ctx.state, { mode: "image", searchLayout: "drift", items: imageResults, anchor, page: 0, atlasActive: false });
+  ctx.innerWidth = 1200;
+  assert.equal(ctx.pageSize(), 35);
+  assert.equal(ctx.currentPageItems().length, 36);
+  ctx.innerWidth = 600;
+  assert.equal(ctx.pageSize(), 15);
+  assert.equal(ctx.currentPageItems().length, 16);
+
+  ctx.innerWidth = 1200;
+  ctx.pageUI.root.hidden = false;
+  ctx.renderInitial();
+  assert.equal(ctx.pageUI.root.hidden, true);
+  ctx.changePage(1);
+  assert.equal(ctx.state.page, 0);
+  const anchorEl = ctx.wallUI.camera.children[0];
+  assert.ok(anchorEl.className.split(" ").includes("anchor"));
+  assert.equal(ctx.wall.cards[0].jx, 0);
+  assert.equal(ctx.wall.cards[0].jy, 0);
+  assert.equal(ctx.wall.cards[0].jz, 0);
+  assert.equal(ctx.wall.centerIndex, 0);
+  assert.ok(anchorEl.style.transform.startsWith("translate3d(0.0px,0.0px,"));
+  assert.equal(ctx.wallUI.meta.textContent, "query  ·  ref.jpg");
+
+  ctx.wall.hover = 1;
+  ctx.updateWallMeta();
+  assert.equal(ctx.wallUI.meta.textContent, "#01  ·  87.6%  ·  match.jpg");
+
+  // settleImageTransition in Drift finds .card.anchor inside wallUI.camera and resumes startWall on settle
+  const { ctx: tctx, timers, flushTimers } = transitionHarness();
+  let stopWallCalls = 0;
+  let startWallCalls = 0;
+  tctx.stopWall = () => { stopWallCalls++; };
+  tctx.startWall = () => { startWallCalls++; };
+  const anchorRect = { left: 450, top: 210, width: 220, height: 165 };
+  const anchorMedia = node("div");
+  anchorMedia.getBoundingClientRect = () => anchorRect;
+  const anchorCard = node("article");
+  anchorCard.querySelector = selector => (selector === ".card-media" ? anchorMedia : null);
+  tctx.wallUI = { camera: node("div") };
+  tctx.wallUI.camera.querySelector = selector => (selector === ".card.anchor" ? anchorCard : null);
+  tctx.el.gallery.querySelector = () => assert.fail("Drift settle must query wallUI.camera, not el.gallery");
+
+  assert.equal(tctx.startImageTransition({
+    path: "/photos/ref.jpg",
+    originRect: { left: 80, top: 120, width: 240, height: 180 },
+    originRatio: 4 / 3,
+    originSrc: "/api/image?path=%2Fphotos%2Fref.jpg",
+  }), true);
+  assert.equal(stopWallCalls, 1);
+
+  startWallCalls = 0;
+  tctx.state.mode = "image";
+  tctx.state.searchLayout = "drift";
+  tctx.state.atlasActive = false;
+  tctx.state.token = 11;
+  tctx.settleImageTransition(11);
+
+  assert.equal(tctx.el.gallery.classList.contains("revealing"), false);
+  assert.equal(anchorCard.classList.contains("anchor-handoff"), true);
+  assert.equal(tctx.stageUI.frame.style.transform, tctx.rectTransform(tctx.containedRect(anchorRect, 4 / 3), tctx.stageState.center));
+  assert.equal(timers.size, 1);
+  assert.equal(startWallCalls, 0);
+
+  flushTimers();
+  assert.equal(anchorCard.classList.contains("anchor-handoff"), false);
+  assert.equal(tctx.stageState.active, false);
+  assert.equal(startWallCalls, 1);
+});
+
+test("spotlight search overlay toggles in Drift across modes and syncLayout updates driftSearch label", () => {
+  const { ctx } = wallHarness();
+  const toasts = [];
+  let focusCalls = 0;
+  let selectCalls = 0;
+  let blurCalls = 0;
+  ctx.toast = message => { toasts.push(message); };
+  ctx.el.input.focus = () => { focusCalls++; };
+  ctx.el.input.select = () => { selectCalls++; };
+  ctx.el.input.blur = () => { blurCalls++; };
+  functions(ctx, "requireModel", "openSearchOverlay", "closeSearchOverlay");
+
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    path: `/photos/spot-${index}.jpg`,
+    score: 0.4,
+    thumbnail_url: `/api/thumbnail?path=spot-${index}.jpg`,
+  }));
+
+  for (const mode of ["home", "text", "image"]) {
+    Object.assign(ctx.state, {
+      mode,
+      homeLayout: "drift",
+      searchLayout: "drift",
+      atlasActive: false,
+      items,
+      homeItems: items,
+      anchor: mode === "image" ? { path: "/photos/ref.jpg", _anchor: true } : null,
+      modelReady: false,
+    });
+    ctx.renderInitial();
+    assert.ok(ctx.wall.frame > 0);
+    assert.equal(ctx.wallCanRun(), true);
+
+    // Blocked while model is not ready
+    ctx.openSearchOverlay();
+    assert.equal(ctx.document.body.classList.contains("search-open"), false);
+    assert.ok(ctx.wall.frame > 0);
+    assert.ok(toasts.length > 0);
+
+    // Ready: opens spotlight overlay, stops wall, focuses and selects input
+    ctx.state.modelReady = true;
+    const prevFocus = focusCalls;
+    const prevSelect = selectCalls;
+    ctx.openSearchOverlay();
+    assert.equal(ctx.document.body.classList.contains("search-open"), true);
+    assert.equal(ctx.wall.frame, 0);
+    assert.equal(ctx.wallCanRun(), false);
+    assert.equal(focusCalls, prevFocus + 1);
+    assert.equal(selectCalls, prevSelect + 1);
+
+    // Closing removes overlay, blurs input, and resumes wall
+    const prevBlur = blurCalls;
+    ctx.closeSearchOverlay();
+    assert.equal(ctx.document.body.classList.contains("search-open"), false);
+    assert.equal(blurCalls, prevBlur + 1);
+    assert.equal(ctx.wallCanRun(), true);
+    assert.ok(ctx.wall.frame > 0);
+  }
+
+  // Non-drift layout focuses/selects input directly without spotlight overlay
+  ctx.state.mode = "text";
+  ctx.state.searchLayout = "composition";
+  ctx.state.modelReady = true;
+  const focusBefore = focusCalls;
+  const selectBefore = selectCalls;
+  ctx.openSearchOverlay();
+  assert.equal(ctx.document.body.classList.contains("search-open"), false);
+  assert.equal(focusCalls, focusBefore + 1);
+  assert.equal(selectCalls, selectBefore + 1);
+
+  // syncLayout updates el.driftSearch text (active query with >22 char truncation, else "search") and clears search-open off-drift
+  ctx.state.searchLayout = "drift";
+  ctx.state.mode = "text";
+  ctx.state.query = "sunlit windows";
+  ctx.syncLayout();
+  assert.equal(ctx.el.driftSearch.textContent, "sunlit windows");
+
+  ctx.state.query = "golden hour archival coastline";
+  ctx.syncLayout();
+  assert.equal(ctx.el.driftSearch.textContent, "golden hour archival …");
+  assert.equal(ctx.el.driftSearch.textContent.length, 22);
+
+  ctx.state.query = "";
+  ctx.syncLayout();
+  assert.equal(ctx.el.driftSearch.textContent, "search");
+
+  ctx.state.query = "sunlit windows";
+  ctx.state.mode = "image";
+  ctx.syncLayout();
+  assert.equal(ctx.el.driftSearch.textContent, "search");
+
+  ctx.state.mode = "home";
+  ctx.syncLayout();
+  assert.equal(ctx.el.driftSearch.textContent, "search");
+
+  ctx.document.body.classList.add("search-open");
+  ctx.state.homeLayout = "composition";
+  ctx.syncLayout();
+  assert.equal(ctx.document.body.classList.contains("search-open"), false);
 });

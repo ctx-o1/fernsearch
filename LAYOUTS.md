@@ -1,13 +1,15 @@
 # Gallery layouts
 
-Composition is the default. Press `L` or use the layout control to switch between
-composition and fixed grid. Home and search remember their image layouts
-separately. The Atlas switch in the header opens the map independently; switching
-it off returns to the image layout without replacing the home sample or search
-results.
+Drift is the default layout for both Home and search. Press `L` or use the layout
+control to cycle through drift, composition, and fixed grid in Home, text search,
+and image search. In Drift, press `/` (or click `search`) to open the centered
+spotlight search overlay. Home and search remember their image layouts separately.
+The Atlas switch in the header opens the map independently; switching it off
+returns to the image layout without replacing the home sample or search results.
 
 | Layout | Desktop | Mobile | Behavior |
 |---|---:|---:|---|
+| Drift | Home/text: 36; image search: 35 + query (6 × 6) | Home/text: 16; image search: 15 + query (4 × 4) | Default Home and search view; 3D spatial kinetic wall — drag to pan in 2D, scroll to surge, `Ctrl`+scroll to zoom depth, hover for bullet-time focus & water-parting, arrow keys to nudge, `/` or `search` for centered spotlight search (`L` cycles drift → composition → fixed grid) |
 | Composition | Home/text: 12; image search: 8 + query | Home: 9; text: 8; image search: 3 + query | Search results paginate |
 | Atlas | All projected assets | All loaded search results | PCA-projected CLIP space; drag to orbit and scroll or use controls to travel |
 | Fixed grid | Home: 6 × 4 (24 tiles); search: 6-column continuous grid | Home: 2 × 4 (8 tiles); search: 2-column continuous grid | Home stays bounded; search results scroll continuously to the end with lazy loading (no pagination) |
