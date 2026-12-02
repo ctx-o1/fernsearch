@@ -140,3 +140,67 @@ test("model loading toggles body classes and triggers ready focus-lock flash onc
   assert.equal(flashCleared, true);
   assert.equal(classes.has("model-ready-flash"), false);
 });
+
+test("atlas buildFieldScene builds mutual ambient edges and updates unboxed meta readout", () => {
+  const ctx = vm.createContext({
+    state: {
+      mode: "home",
+      atlasMap: new Map(),
+      atlasClusters: [{ id: 0, label: "region 01", representative: "a.jpg" }],
+    },
+    field: { scene: [], byPath: new Map(), reps: new Set(), ambientEdges: [], clusters: [], pinned: 0 },
+    fieldUI: { metaText: { textContent: "" }, metaActions: { hidden: true } },
+  });
+  vm.runInContext(
+    ["basename", "shortFieldText", "fieldHash", "atlasPosition", "fieldResultRank", "fieldResultScore", "buildFieldScene", "updateFieldMeta"]
+      .map(scriptFunction)
+      .join("\n"),
+    ctx
+  );
+  const scene = ctx.buildFieldScene([
+    { path: "a.jpg", cluster: 0, position: [0, 0, 0.1], density: 0.9, neighbors: [{ path: "b.jpg", score: 0.91, mutual: true }, { path: "c.jpg", score: 0.65, mutual: false }] },
+    { path: "b.jpg", cluster: 0, position: [0.1, 0.1, 0.1], density: 0.88, neighbors: [{ path: "a.jpg", score: 0.91, mutual: true }] },
+    { path: "c.jpg", cluster: 0, position: [0.6, -0.3, -0.1], density: 0.5, neighbors: [] },
+  ]);
+  assert.equal(scene.length, 3);
+  assert.equal(scene[0].rep, true);
+  assert.equal(ctx.field.ambientEdges.length, 1);
+  ctx.field.scene = scene;
+  ctx.updateFieldMeta(scene[0], [{ node: scene[1], score: 0.91, mutual: true }]);
+  assert.match(ctx.fieldUI.metaText.textContent, /a\.jpg.*1 kin.*91%/);
+  assert.equal(ctx.fieldUI.metaActions.hidden, false);
+});
+
+test("atlas halo mode assigns exploded wing slots around the central 3D galaxy", () => {
+  const ctx = vm.createContext({
+    state: { mode: "home", atlasMode: "halo" },
+    field: { width: 1400, height: 900, haloCards: new Map(), haloKey: "", scene: [] },
+    fieldUI: {},
+  });
+  vm.runInContext(
+    ["aspectRatio", "fieldResultScore", "haloWingSlots", "createOrreryEl", "updateOrreryEl", "syncHaloCards"].map(scriptFunction).join("\n"),
+    ctx
+  );
+  const hero = { index: 0, item: { path: "hero.jpg", width: 400, height: 300 }, screen: { x: 640, y: 420 } };
+  const kin = [
+    { node: { index: 1, item: { path: "k1.jpg", width: 300, height: 400 }, screen: { x: 610, y: 360 } }, score: 0.94, mutual: true },
+    { node: { index: 2, item: { path: "k2.jpg", width: 400, height: 300 }, screen: { x: 770, y: 400 } }, score: 0.91, mutual: true },
+    { node: { index: 3, item: { path: "k3.jpg", width: 400, height: 300 }, screen: { x: 790, y: 500 } }, score: 0.74, mutual: false },
+  ];
+  ctx.syncHaloCards(hero, kin, false);
+  assert.equal(ctx.field.haloCards.size, 4);
+  const heroCard = ctx.field.haloCards.get(0);
+  const tightKin = ctx.field.haloCards.get(2);
+  const bridgeKin = ctx.field.haloCards.get(3);
+  assert.equal(heroCard.primary, true);
+  assert.equal(heroCard.side, "L");
+  assert.equal(tightKin.side, "R");
+  // Similarity-driven scale: tighter mutual kin is larger than distant bridge kin.
+  assert.ok(tightKin.th > bridgeKin.th);
+  // All exploded cards stay clear of the central optical dial.
+  const dialR = Math.min(1400 * 0.215, 900 * 0.295);
+  for (const card of ctx.field.haloCards.values()) {
+    const dist = Math.hypot(card.tx - 700, card.ty - 450);
+    assert.ok(dist > dialR, `card ${card.node.index} overlapped dial (${dist} <= ${dialR})`);
+  }
+});
