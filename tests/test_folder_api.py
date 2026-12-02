@@ -398,3 +398,250 @@ def test_search_returns_cached_position_and_cluster_together(folder_api, monkeyp
     result = response.json()["results"][0]
     assert result["position"] == (position if cache_state == "current" else None)
     assert result["cluster"] == (7 if cache_state == "current" else None)
+
+
+def test_resolve_serve_folder_supports_id_root_subfolder_and_nested_root(tmp_path):
+    import fern.server as server
+
+    photos = tmp_path / "photos"
+    trips = photos / "trips"
+    beach = trips / "beach"
+    unindexed = tmp_path / "unindexed"
+    beach.mkdir(parents=True)
+    unindexed.mkdir()
+
+    instance = SimpleNamespace(
+        list_folders=lambda: [
+            {
+                "id": "photos",
+                "path": str(photos),
+                "directories": [{"path": str(trips), "count": 2}],
+            },
+            {
+                "id": "trips-root",
+                "path": str(trips),
+                "directories": [{"path": str(beach), "count": 1}],
+            },
+        ]
+    )
+
+    by_id = server.resolve_serve_folder(instance, "photos")
+    assert by_id["root_id"] == "photos"
+    assert by_id["directory"] is None
+    assert by_id["path"] == str(photos)
+
+    # Exact nested root match wins over parent root.
+    exact_nested = server.resolve_serve_folder(instance, str(trips))
+    assert exact_nested["root_id"] == "trips-root"
+    assert exact_nested["directory"] is None
+
+    # Subfolder resolves against deepest matching parent root.
+    sub = server.resolve_serve_folder(instance, str(beach))
+    assert sub["root_id"] == "trips-root"
+    assert sub["directory"] == str(beach.resolve())
+    assert sub["name"] == "beach"
+
+    with pytest.raises(ValueError, match="fern embed"):
+        server.resolve_serve_folder(instance, str(unindexed))
+
+    with pytest.raises(ValueError, match="fern folders"):
+        server.resolve_serve_folder(instance, "nonexistent-folder-id")
+
+
+def test_locked_folder_mode_isolates_reads_search_media_and_mutations(
+    monkeypatch, tmp_path
+):
+    import fern.server
+
+    server = importlib.reload(fern.server)
+    photos = tmp_path / "photos"
+    trips = photos / "trips"
+    other = tmp_path / "other"
+    trips.mkdir(parents=True)
+    other.mkdir(parents=True)
+
+    trip_img = trips / "one.jpg"
+    root_img = photos / "two.jpg"
+    other_img = other / "three.jpg"
+    for p in (trip_img, root_img, other_img):
+        p.write_bytes(b"img-bytes")
+
+    records_by_path = {
+        str(trip_img): {"path": str(trip_img), "root_id": "photos", "width": 10, "height": 10},
+        str(root_img): {"path": str(root_img), "root_id": "photos", "width": 10, "height": 10},
+        str(other_img): {"path": str(other_img), "root_id": "other", "width": 10, "height": 10},
+    }
+
+    class MultiLibrary(StubLibrary):
+        def __init__(self):
+            super().__init__(photos, server.MutationBusyError)
+            self.device = "cpu"
+            self.model_name = "siglip-base"
+            self.db_path = str(tmp_path / "db")
+            self.is_indexing = False
+            self.index_progress = {}
+            self.reranker = server.NoOpReranker()
+            self.folders = {
+                "photos": {
+                    "id": "photos",
+                    "path": str(photos),
+                    "include_media": False,
+                    "last_run": None,
+                    "count": 2,
+                    "directories": [
+                        {"path": str(photos), "count": 2},
+                        {"path": str(trips), "count": 1},
+                    ],
+                },
+                "other": {
+                    "id": "other",
+                    "path": str(other),
+                    "include_media": False,
+                    "last_run": None,
+                    "count": 1,
+                    "directories": [{"path": str(other), "count": 1}],
+                },
+            }
+
+        def get_records(self, **kwargs):
+            self.collection_calls.append(kwargs)
+            where = kwargs.get("where") or {}
+            ids = kwargs.get("ids")
+            if ids:
+                matched = [(i, records_by_path[i]) for i in ids if i in records_by_path]
+            elif "path" in where:
+                p = where["path"]
+                matched = [(p, records_by_path[p])] if p in records_by_path else []
+            elif "root_id" in where:
+                rid = where["root_id"]
+                matched = [(k, v) for k, v in records_by_path.items() if v["root_id"] == rid]
+            else:
+                matched = list(records_by_path.items())
+            return {
+                "ids": [k for k, _ in matched],
+                "metadatas": [v for _, v in matched],
+            }
+
+        def search_candidates(self, query, top_k, **kwargs):
+            self.search_calls.append((query, top_k, kwargs))
+            return [
+                server.SearchCandidate(
+                    id=str(root_img), path=root_img, retrieval_score=0.9,
+                    metadata={"width": 10, "height": 10},
+                ),
+                server.SearchCandidate(
+                    id=str(trip_img), path=trip_img, retrieval_score=0.8,
+                    metadata={"width": 10, "height": 10},
+                ),
+            ]
+
+        def search_by_image(self, **kwargs):
+            self.image_calls.append(kwargs)
+            return [(str(root_img), 0.9), (str(trip_img), 0.8)]
+
+        def get_image_dimensions(self, path, version=None):
+            return (10, 10)
+
+        def get_thumbnail_path(self, path, **kwargs):
+            return path
+
+        def find_duplicates(self, threshold=0.97):
+            return [
+                {"paths": [str(trip_img), str(other_img)], "avg_similarity": 0.99},
+                {"paths": [str(trip_img), str(root_img)], "avg_similarity": 0.98},
+            ]
+
+        def get_image_base64(self, path):
+            return "AAAA"
+
+        def remove_images(self, paths, *, _lease=None):
+            return len(paths), []
+
+    library = MultiLibrary()
+    monkeypatch.setattr(server, "searcher", library)
+    monkeypatch.setattr(server, "locked_scope", server.resolve_serve_folder(library, str(trips)))
+
+    summary = server.format_startup_summary(
+        host="127.0.0.1",
+        port=5000,
+        db_path=library.db_path,
+        searcher=library,
+        stats={"total_images": 3, "collection_name": "test"},
+        scope=server.locked_scope,
+    )
+    assert "Folder" in summary
+    assert str(trips.resolve()) in summary
+    assert "1 indexed asset" in summary
+
+    with TestClient(server.app) as client:
+        # Home HTML & status & info expose locked scope and scoped count
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "trips" in home.text
+
+        status_data = client.get("/status").json()
+        assert status_data["loaded"] == 1
+        assert status_data["locked_scope"]["root_id"] == "photos"
+        assert status_data["locked_scope"]["directory"] == str(trips.resolve())
+
+        info_data = client.get("/api/info").json()
+        assert info_data["total_images"] == 1
+        assert info_data["locked_scope"]["name"] == "trips"
+
+        # /folders returns only the locked root with filtered subdirectories
+        folders_data = client.get("/folders").json()
+        assert [f["id"] for f in folders_data["folders"]] == ["photos"]
+        assert folders_data["folders"][0]["count"] == 1
+        assert [d["path"] for d in folders_data["folders"][0]["directories"]] == [str(trips)]
+
+        # Random browse forces locked subfolder and rejects other roots / outside directories
+        rand_ok = client.get("/api/random")
+        assert rand_ok.status_code == 200
+        assert [img["path"] for img in rand_ok.json()["images"]] == [str(trip_img)]
+        assert client.get("/api/random", params={"root_id": "other"}).status_code == 403
+        assert client.get("/api/random", params={"directory": str(photos)}).status_code == 403
+
+        # Search forces locked root + filters results strictly to locked subfolder
+        search_ok = client.post("/search", json={"query": "sunset", "top_k": 5})
+        assert search_ok.status_code == 200
+        assert [r["path"] for r in search_ok.json()["results"]] == [str(trip_img)]
+        assert library.search_calls[-1][2] == {"root_id": "photos"}
+        assert client.post("/search", json={"query": "sunset", "root_id": "other"}).status_code == 403
+
+        # Image search blocks outside image_path and filters results to locked subfolder
+        assert (
+            client.post("/search-by-image", data={"image_path": str(other_img)}).status_code == 403
+        )
+        assert (
+            client.post("/search-by-image", data={"image_path": str(root_img)}).status_code == 403
+        )
+        img_search = client.post("/search-by-image", data={"image_path": str(trip_img)})
+        assert img_search.status_code == 200
+        assert [r["path"] for r in img_search.json()["results"]] == [str(trip_img)]
+
+        # Media endpoints block files outside the served folder
+        assert client.get("/api/image", params={"path": str(trip_img)}).status_code == 200
+        assert client.get("/api/image", params={"path": str(root_img)}).status_code == 403
+        assert client.get("/api/image", params={"path": str(other_img)}).status_code == 403
+        assert client.get("/api/thumbnail", params={"path": str(trip_img)}).status_code == 200
+        assert client.get("/api/thumbnail", params={"path": str(other_img)}).status_code == 403
+
+        # Duplicates exclude items outside the served folder
+        dups = client.post("/duplicates", json={"threshold": 0.95}).json()
+        assert dups["groups"] == []
+
+        # Mutations outside or altering library membership are forbidden
+        assert client.post("/folders", json={"path": str(other)}).status_code == 403
+        assert client.delete("/folders/photos").status_code == 403
+        assert client.post("/folders/other/refresh").status_code == 403
+        assert client.post("/folders/other/reindex").status_code == 403
+        assert client.post("/clear").status_code == 403
+        assert client.post("/index", json={"path": str(other)}).status_code == 403
+        assert client.post("/reindex", json={"path": str(other)}).status_code == 403
+
+        # Delete refuses files outside the served folder without touching disk
+        del_out = client.post("/delete", json={"paths": [str(other_img), str(root_img)]}).json()
+        assert del_out["deleted"] == 0
+        assert len(del_out["failed"]) == 2
+        assert other_img.exists()
+        assert root_img.exists()

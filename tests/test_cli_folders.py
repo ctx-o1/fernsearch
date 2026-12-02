@@ -109,3 +109,41 @@ def test_search_passes_root_filter_to_engine(monkeypatch, cli_calls):
     monkeypatch.setattr(sys, "argv", ["fern", "search", "red car", "--folder", "photos"])
     cli.main()
     assert calls[-1] == ("search", "red car", 5, {"root_id": "photos"})
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        (["serve", "photos"], "photos"),
+        (["serve", "--folder", "photos"], "photos"),
+        (["serve", "/tmp/my-photos", "--port", "8080"], "/tmp/my-photos"),
+    ],
+)
+def test_serve_forwards_folder_argument_to_server(monkeypatch, arguments, expected):
+    from fern import cli
+    import fern.server as server
+
+    captured = []
+
+    def fake_web_main():
+        captured.append(list(sys.argv))
+
+    monkeypatch.setattr(server, "main", fake_web_main)
+    monkeypatch.setattr(sys, "argv", ["fern", *arguments])
+
+    cli.main()
+
+    assert len(captured) == 1
+    argv = captured[0]
+    assert "--folder" in argv
+    assert argv[argv.index("--folder") + 1] == expected
+
+
+def test_serve_rejects_positional_and_flag_folder_together(monkeypatch, capsys):
+    from fern import cli
+
+    monkeypatch.setattr(sys, "argv", ["fern", "serve", "photos", "--folder", "other"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "not both" in capsys.readouterr().err.lower()

@@ -29,7 +29,12 @@ from fern.embed import (
 from fern.reranker import DEFAULT_MODEL as DEFAULT_RERANKER_MODEL
 from fern.reranker import NoOpReranker, Qwen3VLReranker, SearchCandidate
 from fern.paths import resolve_db_path
-from fern.folders import MutationBusyError, path_in_folder, stored_path_in_folder
+from fern.folders import (
+    MutationBusyError,
+    canonical_path,
+    path_in_folder,
+    stored_path_in_folder,
+)
 
 def _initialize_search_model(instance):
     """Prepare inference without blocking access to the indexed library."""
@@ -86,6 +91,7 @@ templates = Jinja2Templates(directory=str(templates_dir))
 # Global instance
 searcher: Optional[LocalImageSearch] = None
 model_name: str = DEFAULT_MODEL
+locked_scope: Optional[dict] = None
 atlas_cache = {
     "key": None, "points": [], "positions": {}, "point_clusters": {},
     "clusters": [], "projection": "pca-3d"
@@ -352,6 +358,142 @@ def _folder_scope(root_id):
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
+def resolve_serve_folder(instance, target: str) -> dict:
+    """Resolve a saved folder ID, registered root path, or indexed subfolder."""
+    cleaned = str(target or "").strip()
+    if not cleaned:
+        raise ValueError("Folder must not be empty")
+    folders = instance.list_folders()
+    for folder in folders:
+        if folder["id"] == cleaned:
+            root_path = str(folder["path"])
+            return {
+                "root_id": str(folder["id"]),
+                "directory": None,
+                "root_path": root_path,
+                "path": root_path,
+                "name": Path(root_path).name or root_path,
+            }
+    resolved = canonical_path(cleaned)
+    resolved_key = os.path.normcase(str(resolved))
+    for folder in folders:
+        root_canonical = canonical_path(folder["path"])
+        if os.path.normcase(str(root_canonical)) == resolved_key:
+            root_path = str(folder["path"])
+            return {
+                "root_id": str(folder["id"]),
+                "directory": None,
+                "root_path": root_path,
+                "path": root_path,
+                "name": Path(root_path).name or root_path,
+            }
+    matching_parents = [
+        (canonical_path(folder["path"]), folder)
+        for folder in folders
+        if path_in_folder(resolved, canonical_path(folder["path"]))
+    ]
+    if matching_parents:
+        _, folder = max(matching_parents, key=lambda pair: len(pair[0].parts))
+        if not resolved.is_dir():
+            has_indexed = any(
+                stored_path_in_folder(entry.get("path", ""), str(resolved))
+                for entry in (folder.get("directories") or [])
+            )
+            if not has_indexed:
+                raise ValueError(f"Subfolder not found: {resolved}")
+        root_path = str(folder["path"])
+        dir_path = str(resolved)
+        return {
+            "root_id": str(folder["id"]),
+            "directory": dir_path,
+            "root_path": root_path,
+            "path": dir_path,
+            "name": Path(dir_path).name or dir_path,
+        }
+    if resolved.is_dir():
+        raise ValueError(
+            f'Folder is not indexed in this library: {resolved}. Run: fern embed "{resolved}"'
+        )
+    raise ValueError(
+        f"Unknown folder or directory not found: {cleaned}. Run 'fern folders' to list saved folders."
+    )
+
+
+def _enforce_scope(root_id: Optional[str] = None, directory: Optional[str] = None):
+    """Force requests inside the served folder when server is folder-locked."""
+    if locked_scope is None:
+        return root_id, directory
+    locked_root = locked_scope["root_id"]
+    locked_dir = locked_scope.get("directory")
+    if root_id is not None and root_id != locked_root:
+        raise HTTPException(status_code=403, detail="Server is locked to a single folder")
+    effective_root = locked_root
+    if locked_dir is not None:
+        if directory is None:
+            effective_dir = locked_dir
+        else:
+            if not Path(directory).is_absolute():
+                raise HTTPException(
+                    status_code=400, detail="Directory scope must be an absolute path"
+                )
+            if not path_in_folder(directory, locked_dir):
+                raise HTTPException(
+                    status_code=403, detail="Directory is outside the served folder"
+                )
+            effective_dir = str(Path(directory).expanduser().resolve())
+    else:
+        effective_dir = directory
+    return effective_root, effective_dir
+
+
+def _path_in_locked_scope(path: str, root_id: Optional[str] = None) -> bool:
+    """Return True when a record belongs to the locked folder (or unlocked)."""
+    if locked_scope is None:
+        return True
+    if root_id is not None and root_id != locked_scope["root_id"]:
+        return False
+    return stored_path_in_folder(path, locked_scope["path"])
+
+
+def _scoped_asset_count(instance) -> int:
+    """Return indexed asset count for the active scope (locked or full library)."""
+    if instance is None:
+        return 0
+    if locked_scope is None:
+        return int((instance.get_stats() or {}).get("total_images", 0))
+    locked_root = locked_scope["root_id"]
+    locked_dir = locked_scope.get("directory")
+    if locked_dir is None:
+        for folder in instance.list_folders():
+            if folder["id"] == locked_root:
+                return int(folder.get("count", 0))
+    records = instance.collection.get(
+        where={"root_id": locked_root}, include=["metadatas"]
+    )
+    paths = {
+        meta["path"]
+        for meta in ((records or {}).get("metadatas") or [])
+        if meta
+        and meta.get("path")
+        and (locked_dir is None or stored_path_in_folder(meta["path"], locked_dir))
+    }
+    return len(paths)
+
+
+def _filter_results_to_directory(results, directory: Optional[str], top_k: int):
+    """Filter SearchCandidate or (path, score) results to a locked subfolder."""
+    if directory is None:
+        return results[:top_k]
+    filtered = []
+    for item in results:
+        path = str(item.path) if isinstance(item, SearchCandidate) else str(item[0])
+        if stored_path_in_folder(path, directory):
+            filtered.append(item)
+            if len(filtered) >= top_k:
+                break
+    return filtered
+
+
 def _start_folder_index(*, path=None, root_id=None, resume=True, include_media=False):
     """Reserve the writer before registration and handing work to a thread."""
     require_model_ready()
@@ -391,7 +533,7 @@ def _start_folder_index(*, path=None, root_id=None, resume=True, include_media=F
     return {"success": True, "message": "Indexing started", "folder": folder}
 
 
-def format_startup_summary(*, host, port, db_path, searcher, stats, reranker=None):
+def format_startup_summary(*, host, port, db_path, searcher, stats, reranker=None, scope=None):
     """Return the concise readiness summary shown after initialization."""
     total_assets = int(stats.get("total_images", 0))
     total_units = int(stats.get("total_visual_units", total_assets))
@@ -404,10 +546,19 @@ def format_startup_summary(*, host, port, db_path, searcher, stats, reranker=Non
         ("Address", f"http://{host}:{port}"),
         ("Device", str(searcher.device).upper()),
         ("Model", str(searcher.model_name)),
-        ("Library", library),
     ]
-    if total_units != total_assets:
-        rows.append(("Search units", f"{total_units:,}"))
+    if scope is not None:
+        scoped_count = _scoped_asset_count(searcher)
+        rows.append(
+            (
+                "Folder",
+                f"{scope['path']} ({scoped_count:,} indexed asset{'s' if scoped_count != 1 else ''})",
+            )
+        )
+    else:
+        rows.append(("Library", library))
+        if total_units != total_assets:
+            rows.append(("Search units", f"{total_units:,}"))
     rows.extend(
         [
             ("Collection", str(stats.get("collection_name", "—"))),
@@ -535,14 +686,15 @@ def reranker_status(results):
 async def index(request: Request):
     """Serve the main HTML page."""
     current_model = searcher.model_name if searcher else model_name
-    stats = searcher.get_stats() if searcher else {}
+    total_images = _scoped_asset_count(searcher) if searcher else 0
 
     template = templates.env.get_template("index.html")
     html = template.render(
         request=request,
         model_name=str(current_model),
         model_type="CLIP",
-        total_images=stats.get("total_images", 0),
+        total_images=total_images,
+        locked_scope=locked_scope,
     )
     return HTMLResponse(content=html)
 
@@ -556,7 +708,8 @@ async def api_info():
         "collection_name": stats.get("collection_name", ""),
         "model_type": "CLIP",
         "db_path": getattr(searcher, "db_path", None),
-        "total_images": stats.get("total_images", 0),
+        "total_images": _scoped_asset_count(searcher) if searcher else 0,
+        "locked_scope": locked_scope,
         "available_models": AVAILABLE_MODELS,
         "default_model": DEFAULT_MODEL,
     }
@@ -570,10 +723,11 @@ async def api_stats():
 
     stats = searcher.get_stats()
     return {
-        "total_images": stats.get("total_images", 0),
+        "total_images": _scoped_asset_count(searcher),
         "model_name": stats.get("model_name", ""),
         "collection_name": stats.get("collection_name", ""),
         "last_indexed": stats.get("last_indexed"),
+        "locked_scope": locked_scope,
     }
 
 
@@ -582,20 +736,22 @@ def search(data: dict):
     """Search images by text query."""
     require_model_ready()
     query = data.get("query", "")
-    root_id = data.get("root_id")
+    root_id, directory = _enforce_scope(data.get("root_id"), data.get("directory"))
     if root_id is not None:
         _folder_scope(root_id)
     top_k = data.get("top_k", 200)
     top_k = min(int(top_k), 500)
+    fetch_k = min(max(top_k * 4, 200), 500) if directory is not None else top_k
 
     start = time.time()
 
     try:
         results = (
-            searcher.search_candidates(query, top_k, root_id=root_id)
+            searcher.search_candidates(query, fetch_k, root_id=root_id)
             if root_id is not None
-            else searcher.search_candidates(query, top_k)
+            else searcher.search_candidates(query, fetch_k)
         )
+        results = _filter_results_to_directory(results, directory, top_k)
     except Exception as e:
         print(f"Search error: {e}")
         return {"results": [], "error": str(e)}
@@ -617,29 +773,34 @@ async def search_by_image(
 ):
     """Image-to-image search endpoint."""
     require_model_ready()
+    root_id, directory = _enforce_scope(root_id, None)
     if root_id is not None:
         _folder_scope(root_id)
+    if image_path and locked_scope is not None and not _path_in_locked_scope(image_path):
+        raise HTTPException(status_code=403, detail="Image is outside the served folder")
     start = time.time()
     top_k = min(top_k, 500)
+    fetch_k = min(max(top_k * 4, 200), 500) if directory is not None else top_k
     exclude_self_bool = exclude_self.lower() == "true"
     scope = {"root_id": root_id} if root_id is not None else {}
 
     try:
         if image_path:
             results = searcher.search_by_image(
-                image_path=image_path, top_k=top_k, exclude_self=exclude_self_bool,
+                image_path=image_path, top_k=fetch_k, exclude_self=exclude_self_bool,
                 **scope,
             )
         elif image:
             image_data = await image.read()
             results = searcher.search_by_image(
                 image_data=image_data,
-                top_k=top_k,
+                top_k=fetch_k,
                 exclude_self=False,
                 **scope,
             )
         else:
             return {"results": [], "error": "No image provided"}
+        results = _filter_results_to_directory(results, directory, top_k)
 
     except Exception as e:
         print(f"Image search error: {e}")
@@ -664,12 +825,17 @@ async def find_duplicates(data: dict):
 
         formatted_groups = []
         for group in duplicate_groups:
+            group_paths = [
+                path for path in group["paths"] if _path_in_locked_scope(path)
+            ]
+            if len(group_paths) < 2:
+                continue
             images = []
             best_path = max(
-                group["paths"],
+                group_paths,
                 key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0,
             )
-            for path in group["paths"]:
+            for path in group_paths:
                 img_b64 = searcher.get_image_base64(path)
                 if img_b64:
                     images.append(
@@ -711,11 +877,33 @@ async def find_duplicates(data: dict):
 @app.get("/folders")
 def list_folders():
     """Browse registered folders even while the AI model is unavailable."""
-    return {"folders": _require_library().list_folders()}
+    instance = _require_library()
+    folders = instance.list_folders()
+    if locked_scope is None:
+        return {"folders": folders}
+    locked_root = locked_scope["root_id"]
+    locked_dir = locked_scope.get("directory")
+    scoped = []
+    for folder in folders:
+        if folder["id"] != locked_root:
+            continue
+        entry = dict(folder)
+        if locked_dir is not None:
+            entry["directories"] = [
+                directory
+                for directory in (folder.get("directories") or [])
+                if directory.get("path")
+                and stored_path_in_folder(directory["path"], locked_dir)
+            ]
+            entry["count"] = _scoped_asset_count(instance)
+        scoped.append(entry)
+    return {"folders": scoped, "locked_scope": locked_scope}
 
 
 @app.post("/folders")
 def add_folder(data: dict):
+    if locked_scope is not None:
+        raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     return _start_folder_index(
         path=data.get("path"), include_media=data.get("include_media", False)
     )
@@ -723,17 +911,23 @@ def add_folder(data: dict):
 
 @app.post("/folders/{root_id}/refresh")
 def refresh_folder(root_id: str):
+    if locked_scope is not None and root_id != locked_scope["root_id"]:
+        raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     return _start_folder_index(root_id=root_id)
 
 
 @app.post("/folders/{root_id}/reindex")
 def rebuild_folder(root_id: str):
+    if locked_scope is not None and root_id != locked_scope["root_id"]:
+        raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     return _start_folder_index(root_id=root_id, resume=False)
 
 
 @app.delete("/folders/{root_id}")
 def remove_folder(root_id: str):
     """Remove indexed records and generated previews, preserving source files."""
+    if locked_scope is not None:
+        raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     instance = _require_library()
     _folder_scope(root_id)
     lease = None
@@ -753,6 +947,14 @@ def remove_folder(root_id: str):
 @app.post("/index")
 def index_folder(data: dict):
     """Compatibility alias for registering and refreshing one folder."""
+    if locked_scope is not None:
+        path = data.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise HTTPException(status_code=403, detail="Server is locked to a single folder")
+        if os.path.normcase(str(canonical_path(path))) != os.path.normcase(
+            str(canonical_path(locked_scope["root_path"]))
+        ):
+            raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     return _start_folder_index(
         path=data.get("path"), resume=data.get("resume", True),
         include_media=data.get("include_media", False),
@@ -762,6 +964,14 @@ def index_folder(data: dict):
 @app.post("/reindex")
 def reindex_folder(data: dict):
     """Force fresh embeddings for one folder without clearing other roots."""
+    if locked_scope is not None:
+        path = data.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise HTTPException(status_code=403, detail="Server is locked to a single folder")
+        if os.path.normcase(str(canonical_path(path))) != os.path.normcase(
+            str(canonical_path(locked_scope["root_path"]))
+        ):
+            raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     return _start_folder_index(
         path=data.get("path"), resume=False,
         include_media=data.get("include_media", False),
@@ -771,6 +981,8 @@ def reindex_folder(data: dict):
 @app.post("/clear")
 def clear_database():
     """Clear indexed records while retaining the registered folders."""
+    if locked_scope is not None:
+        raise HTTPException(status_code=403, detail="Server is locked to a single folder")
     instance = _require_library()
     lease = None
     try:
@@ -804,10 +1016,16 @@ def delete_images(data: dict):
         for path in paths:
             try:
                 indexed = instance.collection.get(
-                    where={"path": path}, limit=1, include=[]
+                    where={"path": path},
+                    limit=1,
+                    include=["metadatas"] if locked_scope is not None else [],
                 )
                 if not indexed or not indexed.get("ids"):
                     raise ValueError("Path is not indexed")
+                if locked_scope is not None:
+                    meta = (indexed.get("metadatas") or [{}])[0] or {}
+                    if not _path_in_locked_scope(path, meta.get("root_id")):
+                        raise ValueError("Path is outside the served folder")
                 os.remove(path)
                 deleted.append(path)
             except Exception as error:
@@ -834,11 +1052,12 @@ async def status():
     return {
         "indexing": searcher.is_indexing if searcher else False,
         "progress": searcher.index_progress if searcher else {},
-        "loaded": stats.get("total_images", 0),
+        "loaded": _scoped_asset_count(searcher) if searcher else 0,
         "model_name": stats.get("model_name", ""),
         "collection_name": stats.get("collection_name", ""),
         "model_ready": searcher.model_ready if searcher else False,
         "model_error": searcher.model_error if searcher else None,
+        "locked_scope": locked_scope,
     }
 
 
@@ -851,6 +1070,7 @@ async def get_embedding_atlas(
 ):
     """Filter one global projection without changing its coordinates."""
     _require_library()
+    root_id, directory = _enforce_scope(root_id, directory)
     folder = _folder_scope(root_id) if root_id is not None else None
     if directory is not None:
         if folder is None:
@@ -919,10 +1139,16 @@ async def get_image(path: str = Query(...)):
         raise HTTPException(status_code=400, detail="Path required")
 
     indexed = searcher.collection.get(
-        where={"path": path}, limit=1, include=[]
+        where={"path": path},
+        limit=1,
+        include=["metadatas"] if locked_scope is not None else [],
     )
     if not indexed or not indexed.get("ids"):
         raise HTTPException(status_code=404, detail="Image is not indexed")
+    if locked_scope is not None:
+        meta = (indexed.get("metadatas") or [{}])[0] or {}
+        if not _path_in_locked_scope(path, meta.get("root_id")):
+            raise HTTPException(status_code=403, detail="Image is outside the served folder")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -939,9 +1165,15 @@ def get_thumbnail(
     if not searcher:
         raise HTTPException(status_code=503, detail="Search not initialized")
 
-    indexed = searcher.collection.get(ids=[path], include=[])
+    indexed = searcher.collection.get(
+        ids=[path], include=["metadatas"] if locked_scope is not None else []
+    )
     if not indexed or path not in indexed.get("ids", []):
         raise HTTPException(status_code=404, detail="Image is not indexed")
+    if locked_scope is not None:
+        meta = (indexed.get("metadatas") or [{}])[0] or {}
+        if not _path_in_locked_scope(path, meta.get("root_id")):
+            raise HTTPException(status_code=403, detail="Image is outside the served folder")
 
     thumbnail_path = searcher.get_thumbnail_path(
         path,
@@ -965,6 +1197,10 @@ def get_media_preview(unit_id: str):
     metadatas = records.get("metadatas") or []
     if not metadatas or not metadatas[0].get("preview_path"):
         raise HTTPException(status_code=404, detail="Preview not found")
+    if locked_scope is not None and not _path_in_locked_scope(
+        str(metadatas[0].get("path", "")), metadatas[0].get("root_id")
+    ):
+        raise HTTPException(status_code=403, detail="Media is outside the served folder")
     preview = Path(str(metadatas[0]["preview_path"])).resolve()
     preview_root = (Path(searcher.db_path).resolve() / "media_previews")
     if preview_root not in preview.parents or not preview.is_file():
@@ -985,6 +1221,10 @@ def get_media_asset(asset_id: str):
     metadatas = records.get("metadatas") or []
     if not metadatas:
         raise HTTPException(status_code=404, detail="Asset not found")
+    if locked_scope is not None and not _path_in_locked_scope(
+        str(metadatas[0].get("path", "")), metadatas[0].get("root_id")
+    ):
+        raise HTTPException(status_code=403, detail="Asset is outside the served folder")
     source = Path(str(metadatas[0]["path"])).resolve()
     if not source.is_file():
         raise HTTPException(status_code=404, detail="Asset not found")
@@ -999,6 +1239,7 @@ async def get_random_images(
 ):
     """Return random images from the loaded index."""
     _require_library()
+    root_id, directory = _enforce_scope(root_id, directory)
     folder = _folder_scope(root_id) if root_id is not None else None
     if directory is not None:
         if folder is None:
@@ -1068,7 +1309,7 @@ async def get_random_images(
 
 def main():
     """Main entry point for the server."""
-    global searcher, model_name
+    global searcher, model_name, locked_scope
 
     parser = argparse.ArgumentParser(description="CLIP Image Search Web UI")
     parser.add_argument(
@@ -1093,6 +1334,11 @@ def main():
         "--db-path",
         default=None,
         help=f"ChromaDB path (FERN_DB_PATH overrides default: {CHROMA_DB_PATH})",
+    )
+    parser.add_argument(
+        "--folder",
+        default=None,
+        help="Serve only this saved folder ID, registered root path, or indexed subfolder",
     )
     parser.add_argument(
         "--list-models",
@@ -1134,6 +1380,7 @@ def main():
         parser.error(str(error))
 
     model_name = args.model
+    locked_scope = None
 
     print("Starting Fern…", flush=True)
     if debug_enabled():
@@ -1157,6 +1404,9 @@ def main():
             defer_model=True,
         )
 
+        if args.folder:
+            locked_scope = resolve_serve_folder(searcher, args.folder)
+
         stats = searcher.get_stats()
 
     except Exception as e:
@@ -1174,6 +1424,7 @@ def main():
             searcher=searcher,
             stats=stats,
             reranker=reranker,
+            scope=locked_scope,
         )
     )
     print()

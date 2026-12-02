@@ -451,3 +451,74 @@ test("a synchronous folder fetch failure also clears its timer and can retry", a
   assert.equal(ctx.folderUI.root.disabled, false);
   assert.equal(ctx.folderUI.root.children[0].textContent, "All library");
 });
+
+test("locked folder mode disables root switching, hides Add folder and Remove index, and prevents escaping scope", async () => {
+  const ctx = harness();
+  ctx.folderUI.addSection = node();
+  ctx.state.lockedScope = {
+    root_id: "photos",
+    directory: "/photos/trips",
+    root_path: "/photos",
+    path: "/photos/trips",
+    name: "trips",
+  };
+  ctx.state.rootId = "photos";
+  ctx.state.directory = "/photos/trips";
+  ctx.state.folders = [
+    {
+      id: "photos",
+      path: "/photos",
+      count: 4,
+      directories: [
+        { path: "/photos/trips", count: 4 },
+        { path: "/photos/trips/beach", count: 2 },
+      ],
+    },
+  ];
+  ctx.state.foldersLoaded = true;
+  let loadHomeCalled = 0;
+  ctx.loadHome = () => { loadHomeCalled++; };
+  functions(
+    ctx,
+    "selectedFolder",
+    "basename",
+    "directoryName",
+    "scopeName",
+    "updateScopeUI",
+    "renderFolderScopes",
+    "folderRunText",
+    "renderFolders",
+    "updateFolderLoadUI",
+    "selectScope"
+  );
+
+  ctx.renderFolderScopes();
+  ctx.renderFolders();
+  ctx.updateFolderLoadUI();
+
+  assert.equal(ctx.folderUI.root.disabled, true);
+  assert.equal(ctx.folderUI.all.hidden, true);
+  assert.equal(ctx.folderUI.addSection.hidden, true);
+  assert.equal(ctx.folderUI.root.children.length, 1);
+  assert.equal(ctx.folderUI.root.children[0].value, "photos");
+  assert.equal(ctx.folderUI.directory.children[0].value, "/photos/trips");
+  assert.equal(ctx.folderUI.directory.children[1].value, "/photos/trips/beach");
+  assert.equal(ctx.folderUI.label.textContent, "Browsing: trips");
+
+  // Rendered saved folder actions omit "remove"
+  const actionsWrap = ctx.folderUI.list.children[0].children.at(-1);
+  const actionIds = actionsWrap.children.map(btn => btn.dataset.folderAction);
+  assert.deepEqual(actionIds, ["browse", "refresh", "reindex"]);
+
+  // Attempting to clear scope cannot escape the locked folder/subfolder
+  ctx.selectScope("", "");
+  assert.equal(ctx.state.rootId, "photos");
+  assert.equal(ctx.state.directory, "/photos/trips");
+  assert.equal(loadHomeCalled, 1);
+
+  // Navigating into a nested subfolder stays allowed
+  ctx.selectScope("photos", "/photos/trips/beach");
+  assert.equal(ctx.state.rootId, "photos");
+  assert.equal(ctx.state.directory, "/photos/trips/beach");
+  assert.equal(ctx.folderUI.label.textContent, "Browsing: beach");
+});

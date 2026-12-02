@@ -214,6 +214,9 @@ def cmd_serve(args):
     if args.reranker:
         sys.argv.extend(["--reranker", args.reranker])
         sys.argv.extend(["--rerank-limit", str(args.rerank_limit)])
+    folder = getattr(args, "folder", None) or getattr(args, "folder_flag", None)
+    if folder:
+        sys.argv.extend(["--folder", folder])
     
     web_main()
 
@@ -234,6 +237,8 @@ Examples:
   fern folders                            # List saved folders
   fern folders refresh <id>               # Resume or update a folder
   fern serve                              # Open web UI
+  fern serve /path/to/images              # Serve only one indexed folder
+  fern serve --folder <id>                # Serve only one saved folder ID
   fern serve --port 8080                  # UI on custom port
         """
     )
@@ -350,6 +355,19 @@ Examples:
         description="Start the web interface for visual search."
     )
     serve_parser.add_argument(
+        "folder",
+        nargs="?",
+        default=None,
+        help="Serve only this indexed folder path, subfolder path, or saved folder ID",
+    )
+    serve_parser.add_argument(
+        "--folder",
+        dest="folder_flag",
+        metavar="FOLDER",
+        default=None,
+        help="Serve only this saved folder ID or indexed folder path",
+    )
+    serve_parser.add_argument(
         "--port",
         "-p",
         type=int,
@@ -387,6 +405,9 @@ Examples:
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    if args.command == "serve" and args.folder and args.folder_flag:
+        parser.error("Specify a folder either positionally or with --folder, not both")
 
     try:
         args.db_path = str(resolve_db_path(args.db_path))
