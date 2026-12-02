@@ -398,7 +398,8 @@ def test_folder_atlas_uses_global_coordinates_and_rejects_escape(engine, tmp_pat
         assert response.status_code == 200
         data = response.json()
         assert data["total"] == 1
-        assert data["points"] == [next(point for point in all_points if point["path"] == str(nested))]
+        expected_global = next(point for point in all_points if point["path"] == str(nested))
+        assert data["points"] == [{**expected_global, "neighbors": []}]
         assert sum(cluster["count"] for cluster in data["clusters"]) == 1
         assert client.get("/api/atlas", params={"root_id": root_id, "directory": str(other)}).status_code == 400
         assert client.get("/api/atlas", params={"root_id": "unknown"}).status_code == 404

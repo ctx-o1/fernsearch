@@ -147,12 +147,13 @@ def test_embedding_atlas_returns_cached_bounded_3d_projection(monkeypatch):
     assert first.status_code == 200
     assert first.json() == repeated.json()
     assert len(calls) == 1
-    assert first.json()["projection"] == "pca-3d"
+    assert first.json()["projection"] == "manifold-3d"
     assert first.json()["count"] == 24
     assert first.json()["total"] == len(paths)
     assert first.json()["has_more"] is True
     assert first.json()["next_offset"] == 24
     assert 1 <= len(first.json()["clusters"]) <= 10
+    assert all(cluster["representative"] in paths for cluster in first.json()["clusters"])
     assert second.json()["count"] == 6
     assert second.json()["has_more"] is False
     points = first.json()["points"] + second.json()["points"]
@@ -162,6 +163,11 @@ def test_embedding_atlas_returns_cached_bounded_3d_projection(monkeypatch):
         assert len(point["position"]) == 3
         assert all(math.isfinite(value) for value in point["position"])
         assert isinstance(point["cluster"], int)
+        assert isinstance(point["neighbors"], list) and len(point["neighbors"]) >= 1
+        for nb in point["neighbors"]:
+            assert nb["path"] in paths and nb["path"] != point["path"]
+            assert isinstance(nb["mutual"], bool)
+            assert math.isfinite(nb["score"])
         assert "embeddings" not in point
 
 

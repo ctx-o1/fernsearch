@@ -19,6 +19,11 @@ from starlette.concurrency import run_in_threadpool
 import uvicorn
 
 import fern
+from fern.atlas import (
+    build_manifold_atlas,
+    normalise_atlas_projection,
+    normalise_rows,
+)
 from fern.diagnostics import debug_enabled
 from fern.embed import (
     AVAILABLE_MODELS,
@@ -94,7 +99,7 @@ model_name: str = DEFAULT_MODEL
 locked_scope: Optional[dict] = None
 atlas_cache = {
     "key": None, "points": [], "positions": {}, "point_clusters": {},
-    "clusters": [], "projection": "pca-3d"
+    "point_neighbors": {}, "clusters": [], "projection": "manifold-3d"
 }
 atlas_cache_lock = threading.Lock()
 ATLAS_SCAN_PAGE = 2048
@@ -103,18 +108,11 @@ ATLAS_FIT_SAMPLE = 2048
 
 def _normalise_atlas_projection(projection: np.ndarray) -> np.ndarray:
     """Fit the cloud with one shared scale without clipping or distorting axes."""
-    if not len(projection):
-        return projection
-    radius = np.linalg.norm(projection, axis=1)
-    scale = float(np.percentile(radius, 98))
-    if scale <= 1e-8:
-        return np.zeros_like(projection)
-    return projection / scale
+    return normalise_atlas_projection(projection)
 
 
 def _normalise_rows(matrix: np.ndarray) -> np.ndarray:
-    lengths = np.linalg.norm(matrix, axis=1, keepdims=True)
-    return matrix / np.maximum(lengths, 1e-8)
+    return normalise_rows(matrix)
 
 
 def _fit_cosine_clusters(matrix: np.ndarray, cluster_count: int) -> np.ndarray:
@@ -228,7 +226,7 @@ def _build_atlas_points():
     if not unique:
         atlas_cache.update(
             key=cache_key, points=[], positions={}, point_clusters={},
-            clusters=[], projection="pca-3d"
+            point_neighbors={}, clusters=[], projection="manifold-3d"
         )
         return []
 
@@ -238,46 +236,35 @@ def _build_atlas_points():
             paths,
             key=lambda path: hashlib.sha256(path.encode("utf-8")).digest(),
         )[:ATLAS_FIT_SAMPLE]
-        projection_name = "sampled-pca-3d"
     else:
         fit_paths = paths
-        projection_name = "pca-3d"
 
     fit_matrix = np.stack([unique[path][2] for path in fit_paths])
     cluster_count = min(len(fit_paths), min(10, max(4, round(np.sqrt(len(paths) / 300)))))
     cluster_centers = _fit_cosine_clusters(fit_matrix, cluster_count)
-    center = fit_matrix.mean(axis=0, keepdims=True)
-    fit_matrix = fit_matrix - center
-    cluster_ids = np.zeros(len(paths), dtype=np.int16)
-    if len(fit_paths) >= 3:
-        _, _, components = np.linalg.svd(fit_matrix, full_matrices=False)
-        dimensions = min(3, components.shape[0])
-        # SVD signs are arbitrary. Fix them to keep the same camera view stable.
-        for axis in range(dimensions):
-            loading = components[axis]
-            pivot = int(np.argmax(np.abs(loading)))
-            if loading[pivot] < 0:
-                components[axis] *= -1
-        components = components[:dimensions]
-        projection = np.zeros((len(paths), 3), dtype=np.float32)
-        for start in range(0, len(paths), ATLAS_SCAN_PAGE):
-            page_paths = paths[start : start + ATLAS_SCAN_PAGE]
-            page_matrix = np.stack([unique[path][2] for path in page_paths])
-            projection[start : start + len(page_paths), :dimensions] = (
-                page_matrix - center
-            ) @ components.T
-            cluster_ids[start : start + len(page_paths)] = np.argmax(
-                _normalise_rows(page_matrix) @ cluster_centers.T,
-                axis=1,
-            )
+
+    all_embeddings = np.stack([unique[path][2] for path in paths])
+    unit_all = _normalise_rows(all_embeddings)
+    if len(paths) >= 3:
+        cluster_sims = unit_all @ cluster_centers.T
+        cluster_ids = np.argmax(cluster_sims, axis=1).astype(np.int16)
     else:
-        projection = np.zeros((len(paths), 3), dtype=np.float32)
-        projection[:, 0] = np.linspace(-0.55, 0.55, len(paths))
         cluster_ids = np.arange(len(paths), dtype=np.int16)
-    projection = _normalise_atlas_projection(projection)
+        cluster_sims = np.eye(len(paths), cluster_count, dtype=np.float32)
+
+    projection, knn_indices, knn_sims, knn_mutual, density, projection_name = (
+        build_manifold_atlas(all_embeddings, paths, cluster_ids, cluster_centers)
+    )
+
+    cluster_reps = {}
+    for c in range(cluster_count):
+        members = np.flatnonzero(cluster_ids == c)
+        if len(members):
+            best_idx = int(members[int(np.argmax(cluster_sims[members, c]))])
+            cluster_reps[c] = paths[best_idx]
 
     points = []
-    for path, position, cluster_id in zip(paths, projection, cluster_ids):
+    for idx, (path, position, cluster_id) in enumerate(zip(paths, projection, cluster_ids)):
         unused_rank, unit_id, unused_embedding, item = unique[path]
         width = int(item.get("width", 0))
         height = int(item.get("height", 0))
@@ -290,6 +277,16 @@ def _build_atlas_points():
             if media_kind != "image" and unit_id
             else f"/api/thumbnail?{urlencode({'path': path, 'v': version, 'size': 384, 'quality': 84})}"
         )
+        neighbors = [
+            {
+                "path": paths[int(nb_idx)],
+                "score": round(float(nb_sim), 4),
+                "mutual": bool(nb_mut),
+            }
+            for nb_idx, nb_sim, nb_mut in zip(
+                knn_indices[idx], knn_sims[idx], knn_mutual[idx]
+            )
+        ]
         points.append(
             {
                 "path": path,
@@ -305,6 +302,8 @@ def _build_atlas_points():
                 ),
                 "cluster": int(cluster_id),
                 "position": [round(float(value), 5) for value in position],
+                "density": round(float(density[idx]), 4),
+                "neighbors": neighbors,
             }
         )
 
@@ -314,16 +313,18 @@ def _build_atlas_points():
             "id": cluster,
             "label": f"region {cluster + 1:02d}",
             "count": int(cluster_sizes[cluster]),
+            "representative": cluster_reps.get(cluster),
         }
         for cluster in range(cluster_count)
     ]
     atlas_cache.update(
-        # A concurrent write may finish while PCA is being computed. Such a
+        # A concurrent write may finish while projection is being computed. Such a
         # snapshot can be displayed, but must be rebuilt on the next request.
         key=cache_key if _atlas_key() == cache_key else None,
         points=points,
         positions={point["path"]: point["position"] for point in points},
         point_clusters={point["path"]: point["cluster"] for point in points},
+        point_neighbors={point["path"]: point["neighbors"] for point in points},
         clusters=clusters,
         projection=projection_name,
     )
@@ -585,11 +586,13 @@ def format_search_results(results):
     # Reuse an already-built map without making ordinary search wait for PCA.
     positions = {}
     point_clusters = {}
+    point_neighbors = {}
     if atlas_cache_lock.acquire(blocking=False):
         try:
             if atlas_cache["key"] is not None and atlas_cache["key"] == _atlas_key():
                 positions = atlas_cache["positions"]
                 point_clusters = atlas_cache["point_clusters"]
+                point_neighbors = atlas_cache.get("point_neighbors", {})
         finally:
             atlas_cache_lock.release()
     for result in results:
@@ -638,6 +641,12 @@ def format_search_results(results):
             width, height = searcher.get_image_dimensions(path, version)
         if thumbnail_url is None:
             thumbnail_url = f"/api/thumbnail?{urlencode({'path': path, 'v': version, 'size': 640, 'quality': 90})}"
+        raw_neighbors = point_neighbors.get(path)
+        neighbors = (
+            [nb for nb in raw_neighbors if _path_in_locked_scope(nb["path"])]
+            if raw_neighbors is not None and locked_scope is not None
+            else raw_neighbors
+        )
         formatted.append(
             {
                 "path": path,
@@ -658,6 +667,7 @@ def format_search_results(results):
                 "matched_at_ms": matched_at_ms,
                 "position": positions.get(path),
                 "cluster": point_clusters.get(path),
+                "neighbors": neighbors,
             }
         )
     return formatted
@@ -1086,13 +1096,36 @@ async def get_embedding_atlas(
             points = [point for point in points if point.get("root_id") == root_id]
         if directory is not None:
             points = [point for point in points if stored_path_in_folder(point["path"], directory)]
+        visible_paths = {point["path"] for point in points}
+        if folder is not None or directory is not None:
+            points = [
+                {
+                    **point,
+                    "neighbors": [
+                        nb for nb in (point.get("neighbors") or []) if nb["path"] in visible_paths
+                    ],
+                }
+                for point in points
+            ]
         # Counts describe the visible subset; IDs and geometry remain global.
         cluster_counts = {}
+        cluster_best = {}
         for point in points:
             cluster = point["cluster"]
             cluster_counts[cluster] = cluster_counts.get(cluster, 0) + 1
+            best = cluster_best.get(cluster)
+            if best is None or point.get("density", 0.0) > best[0]:
+                cluster_best[cluster] = (point.get("density", 0.0), point["path"])
         clusters = [
-            {**cluster, "count": cluster_counts[cluster["id"]]}
+            {
+                **cluster,
+                "count": cluster_counts[cluster["id"]],
+                "representative": (
+                    cluster.get("representative")
+                    if cluster.get("representative") in visible_paths
+                    else cluster_best[cluster["id"]][1]
+                ),
+            }
             for cluster in global_clusters if cluster["id"] in cluster_counts
         ]
         total = len(points)
