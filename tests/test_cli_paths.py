@@ -63,7 +63,7 @@ def test_entrypoints_choose_current_environment_or_explicit_database(
 
     assert opened == [str(requested if explicit else environment)]
     assert len(served) == (1 if entrypoint == "server" else 0)
-    assert len(loaded) == (0 if entrypoint == "server" else 1)
+    assert loaded == []
     assert not environment.exists()
     assert not requested.exists()
 

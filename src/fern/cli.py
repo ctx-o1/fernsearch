@@ -3,16 +3,27 @@
 import argparse
 import sys
 
-from fern.embed import (
-    CHROMA_DB_PATH,
-    DEFAULT_MODEL,
-    LocalImageSearch,
-    list_available_models,
-)
 from fern.diagnostics import debug_enabled
-from fern.paths import resolve_db_path
+from fern.models import DEFAULT_MODEL, list_available_models
+from fern.paths import default_db_path, resolve_db_path
 from fern.reranker import DEFAULT_MODEL as DEFAULT_RERANKER_MODEL
 from fern.reranker import Qwen3VLReranker
+
+
+CHROMA_DB_PATH = str(default_db_path())
+
+# Lazily populated so lightweight commands (--help, --list-models, serve handoff)
+# never import ChromaDB, PyTorch, or Transformers up front. Tests may monkeypatch
+# this attribute directly.
+LocalImageSearch = None
+
+
+def _engine_class():
+    if LocalImageSearch is not None:
+        return LocalImageSearch
+    from fern.embed import LocalImageSearch as _Engine
+
+    return _Engine
 
 
 def _reranker(args):
@@ -29,12 +40,12 @@ def _reranker(args):
 def cmd_embed(args):
     """Embed/index images from a directory."""
     import torch
-    
+
     if not args.folder:
         print("Error: Folder path required")
         print("Usage: fern embed <folder> [options]")
         sys.exit(1)
-    
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if debug_enabled():
         print(f"[INFO] Using device: {device}")
@@ -42,15 +53,15 @@ def cmd_embed(args):
             print("[WARNING] Running on CPU - this will be slow. Consider using a CUDA-enabled PyTorch for GPU acceleration.")
 
     print(f"Loading model: {args.model} ({device.upper()})", flush=True)
-    
+
     try:
-        searcher = LocalImageSearch(
+        searcher = _engine_class()(
             model_name=args.model, db_path=args.db_path
         )
     except Exception as e:
         print(f"[ERROR] Failed to load model: {e}")
         sys.exit(1)
-    
+
     # Index images with specified batch size
     try:
         success = searcher.index_images(
@@ -64,48 +75,50 @@ def cmd_embed(args):
         sys.exit(1)
     if not success:
         sys.exit(1)
-    
+
     print(f"\n✓ Done! Collection: {searcher.collection_name}")
 
 
 def cmd_search(args):
     """Search for images using text query."""
-    import torch
-    
     if not args.query:
         print("Error: Search query required")
         print("Usage: fern search <query> [options]")
         sys.exit(1)
-    
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if debug_enabled():
-        print(f"[INFO] Using device: {device}")
-        if device == "cpu":
-            print("[WARNING] Running on CPU - this will be slow. Consider using a CUDA-enabled PyTorch for GPU acceleration.")
-        print(f"Loading model: {args.model}")
-    
+
     try:
-        searcher = LocalImageSearch(
+        searcher = _engine_class()(
             model_name=args.model,
             db_path=args.db_path,
             reranker=_reranker(args),
+            defer_model=True,
         )
     except Exception as e:
-        print(f"[ERROR] Failed to load model: {e}")
+        print(f"[ERROR] Failed to open database: {e}")
         sys.exit(1)
-    
-    # Check if we have any images
+
+    # Check if we have any images before loading model weights
     stats = searcher.get_stats()
     if stats["total_images"] == 0:
         print(f"No images indexed for model: {args.model}")
         print(f"Run: fern embed <folder> --model {args.model}")
         sys.exit(1)
-    
+
+    if debug_enabled():
+        print(f"Loading model: {args.model}")
+
+    try:
+        if hasattr(searcher, "ensure_model"):
+            searcher.ensure_model()
+    except Exception as e:
+        print(f"[ERROR] Failed to load model: {e}")
+        sys.exit(1)
+
     # Search
     query = " ".join(args.query) if isinstance(args.query, list) else args.query
     print(f"\nSearching for: {query}")
     print(f"Collection: {stats['collection_name']} ({stats['total_images']} images)\n")
-    
+
     try:
         scope = {"root_id": args.root_id} if args.root_id else {}
         results = searcher.search(query, args.top_k, **scope)
@@ -116,30 +129,21 @@ def cmd_search(args):
 
 
 def cmd_stats(args):
-    """Show database statistics."""
-    import torch
-    
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if debug_enabled():
-        print(f"[INFO] Using device: {device}")
-        if device == "cpu":
-            print("[WARNING] Running on CPU - this will be slow. Consider using a CUDA-enabled PyTorch for GPU acceleration.")
-        print(f"Loading model: {args.model}")
-    
+    """Show database statistics without loading model weights."""
     try:
-        searcher = LocalImageSearch(
-            model_name=args.model, db_path=args.db_path
+        searcher = _engine_class()(
+            model_name=args.model, db_path=args.db_path, defer_model=True
         )
     except Exception as e:
-        print(f"[ERROR] Failed to load model: {e}")
+        print(f"[ERROR] Failed to open database: {e}")
         sys.exit(1)
-    
+
     stats = searcher.get_stats()
     print("\nDatabase Stats:")
     print(f"  Collection: {stats['collection_name']}")
     print(f"  Model: {stats['model_name']}")
     print(f"  Total images: {stats['total_images']}")
-    if stats['last_indexed']:
+    if stats["last_indexed"]:
         print(f"  Last indexed: {stats['last_indexed']}")
 
 
@@ -153,7 +157,7 @@ def cmd_folders(args):
             print("Loading saved folders...", flush=True)
         if action in {"refresh", "rebuild"}:
             print(f"Loading model: {args.model}", flush=True)
-        searcher = LocalImageSearch(
+        searcher = _engine_class()(
             model_name=args.model,
             db_path=args.db_path,
             defer_model=action in {"list", "remove"},
@@ -189,14 +193,6 @@ def cmd_folders(args):
 
 def cmd_serve(args):
     """Launch the web UI."""
-    import torch
-    
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if debug_enabled():
-        print(f"[INFO] Using device: {device}")
-        if device == "cpu":
-            print("[WARNING] Running on CPU - this will be slow. Consider using a CUDA-enabled PyTorch for GPU acceleration.")
-    
     from fern.server import main as web_main
     
     # Pass args to server

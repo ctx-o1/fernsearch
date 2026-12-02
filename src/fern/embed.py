@@ -1,15 +1,20 @@
 """LocalImageSearch - AI-powered local image search with CLIP and ChromaDB."""
 
+from __future__ import annotations
+
 import argparse
 import base64
 import hashlib
 import json
 import math
 import os
+import queue
 import re
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from contextlib import contextmanager
 from datetime import datetime
@@ -20,10 +25,8 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import chromadb
 import numpy as np
-import torch
 from PIL import Image, ImageOps
 from tqdm import tqdm
-from transformers import AutoModel, AutoProcessor
 
 from fern.diagnostics import configure_transformers_output, debug_enabled
 from fern.folders import (
@@ -37,24 +40,29 @@ from fern.folders import (
     writer_busy,
 )
 from fern.media import DEFAULT_POLICY, SamplingPolicy, extract_visual_units
+from fern.models import AVAILABLE_MODELS, DEFAULT_MODEL, list_available_models
 from fern.paths import default_db_path, resolve_db_path
 from fern.reranker import NoOpReranker, Reranker, SearchCandidate
 
 
-configure_transformers_output()
+_TORCH = None
 
-AVAILABLE_MODELS = [
-    "openai/clip-vit-base-patch32",
-    "openai/clip-vit-base-patch16",
-    "openai/clip-vit-large-patch14",
-    "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
-    "laion/CLIP-ViT-B-16-laion2B-s34B-b88K",
-    "laion/CLIP-ViT-L-14-laion2B-s32B-b82K",
-    "laion/CLIP-ViT-H-14-laion2B-s32B-b79K",
-    "laion/CLIP-ViT-g-14-laion2B-s12B-b42K",
-]
 
-DEFAULT_MODEL = "laion/CLIP-ViT-L-14-laion2B-s32B-b82K"
+def _torch():
+    """Lazily import PyTorch so DB-only commands skip torch/CUDA startup."""
+    global _TORCH
+    if _TORCH is None:
+        import torch as _mod
+
+        _TORCH = _mod
+    return _TORCH
+
+
+def __getattr__(name: str):
+    if name == "torch":
+        return _torch()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # ChromaDB settings
 CHROMA_DB_PATH = str(default_db_path())
@@ -100,7 +108,8 @@ class LocalImageSearch:
         media_policy: SamplingPolicy = DEFAULT_POLICY,
         defer_model: bool = False,
     ):
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self._device: Optional[str] = None
+        self._dtype = None
         self.model_name = (
             model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
         )
@@ -122,6 +131,37 @@ class LocalImageSearch:
 
         # Load model
         if not defer_model:
+            self.ensure_model()
+
+    @property
+    def device(self) -> str:
+        device = getattr(self, "_device", None)
+        if device is None:
+            torch = _torch()
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            self._device = device
+        return device
+
+    @device.setter
+    def device(self, value: str) -> None:
+        self._device = value
+        self._dtype = None
+
+    @property
+    def dtype(self):
+        dtype = getattr(self, "_dtype", None)
+        if dtype is None:
+            dtype = self._model_dtype()
+            self._dtype = dtype
+        return dtype
+
+    @dtype.setter
+    def dtype(self, value) -> None:
+        self._dtype = value
+
+    def ensure_model(self) -> None:
+        """Load the vision/text model on demand if it has not been loaded yet."""
+        if not getattr(self, "model_ready", False):
             self._load_model()
             self.model_ready = True
 
@@ -403,23 +443,61 @@ class LocalImageSearch:
         records = self.collection.get(where=where, include=[])
         return len(records.get("ids") or []), {"where": where}
 
+    def _model_dtype(self):
+        """Select optimal inference precision for the active device."""
+        torch = _torch()
+        if self.device == "cuda":
+            return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return torch.float32
+
+    def _move_inputs(self, inputs: dict) -> dict:
+        """Move processor outputs to the active device and inference dtype."""
+        torch = _torch()
+        dtype = self.dtype
+        non_blocking = self.device == "cuda"
+        moved = {}
+        for key, value in inputs.items():
+            if isinstance(value, torch.Tensor):
+                if value.is_floating_point():
+                    moved[key] = value.to(
+                        device=self.device, dtype=dtype, non_blocking=non_blocking
+                    )
+                else:
+                    moved[key] = value.to(
+                        device=self.device, non_blocking=non_blocking
+                    )
+            else:
+                moved[key] = value.to(self.device)
+        return moved
+
     def _load_model(self) -> None:
         """Load CLIP model and processor using Auto classes."""
+        torch = _torch()
+        from transformers import AutoModel, AutoProcessor
+
+        configure_transformers_output()
+        self.dtype = self._model_dtype()
+        if self.device == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         if debug_enabled():
-            print(f"Loading CLIP model ({self.model_name}) on {self.device}...")
+            print(
+                f"Loading CLIP model ({self.model_name}) on {self.device} ({self.dtype})..."
+            )
 
         self.model = AutoModel.from_pretrained(
-            self.model_name, low_cpu_mem_usage=True, dtype=torch.float32
+            self.model_name, low_cpu_mem_usage=True, dtype=self.dtype
         ).to(self.device)
         self.processor = AutoProcessor.from_pretrained(self.model_name)
         self.model.eval()
         if debug_enabled():
-            print(f"[OK] Model loaded on {self.device}")
+            print(f"[OK] Model loaded on {self.device} ({self.dtype})")
 
     def _extract_tensor(
-        self, model_output: Union[torch.Tensor, object]
-    ) -> torch.Tensor:
+        self, model_output: Union["torch.Tensor", object]
+    ):
         """Safely extract tensor from model output."""
+        torch = _torch()
         if isinstance(model_output, torch.Tensor):
             return model_output
         if hasattr(model_output, "pooler_output"):
@@ -432,7 +510,8 @@ class LocalImageSearch:
             raise TypeError(f"Cannot extract features from {type(model_output)}")
 
     def _normalize(self, features: torch.Tensor) -> torch.Tensor:
-        """L2 normalize embeddings."""
+        """L2 normalize embeddings in float32 for numerical stability."""
+        features = features.float()
         return features / (features.norm(dim=-1, keepdim=True) + 1e-8)
 
     @staticmethod
@@ -539,7 +618,8 @@ class LocalImageSearch:
                 indexed = self._get_indexed_images() if resume else {}
                 pending = []
                 for path in paths:
-                    if indexed.get(path) == self._get_image_hash(path):
+                    existing_hash = indexed.get(path)
+                    if existing_hash is not None and existing_hash == self._get_image_hash(path):
                         run["skipped"] += 1
                     else:
                         pending.append(path)
@@ -555,53 +635,82 @@ class LocalImageSearch:
                 elif not pending:
                     print("All still images already indexed.", flush=True)
                 if pending:
+                    upsert_chunk = max(batch_size, 128)
+                    buf_ids: List[str] = []
+                    buf_embeddings: List[List[float]] = []
+                    buf_metadatas: List[dict] = []
+                    last_run_sync = time.monotonic()
+
+                    def flush_buffer(force_sync: bool = False) -> None:
+                        nonlocal last_run_sync
+                        if buf_ids:
+                            try:
+                                self.collection.upsert(
+                                    ids=buf_ids,
+                                    embeddings=buf_embeddings,
+                                    metadatas=buf_metadatas,
+                                )
+                                self._changed()
+                                run["processed"] += len(buf_ids)
+                            except Exception as error:
+                                run["failed"] += len(buf_ids)
+                                tqdm.write(f"Error processing batch: {error}", file=sys.stderr)
+                            finally:
+                                buf_ids.clear()
+                                buf_embeddings.clear()
+                                buf_metadatas.clear()
+                        now = time.monotonic()
+                        if force_sync or (now - last_run_sync) >= 2.0:
+                            self._set_folder_run(folder["id"], run)
+                            last_run_sync = now
+
+                    seen = 0
                     with tqdm(
                         total=len(pending), desc="Indexing", unit="image",
                         dynamic_ncols=True,
                     ) as progress:
-                        for start in range(0, len(pending), batch_size):
-                            batch_paths = pending[start:start + batch_size]
-                            images, valid_paths, valid_hashes = [], [], []
-                            try:
-                                for path in batch_paths:
+                        try:
+                            for batch_count, valid_paths, valid_hashes, inputs, errors, proc_error in self._iter_prepared_batches(pending, batch_size):
+                                for bad_path, error in errors:
+                                    run["failed"] += 1
+                                    tqdm.write(f"Cannot load {bad_path}: {error}", file=sys.stderr)
+                                if proc_error is not None:
+                                    run["failed"] += len(valid_paths)
+                                    tqdm.write(f"Error processing batch: {proc_error}", file=sys.stderr)
+                                elif inputs is not None and valid_paths:
                                     try:
-                                        file_hash = self._get_image_hash(path)
-                                        with Image.open(path) as source:
-                                            images.append(source.convert("RGB"))
-                                        valid_paths.append(path)
-                                        valid_hashes.append(file_hash)
-                                    except Exception as error:
-                                        run["failed"] += 1
-                                        tqdm.write(f"Cannot load {path}: {error}", file=sys.stderr)
-                                if images:
-                                    try:
-                                        embeddings = self._encode_images(images, batch_size)
-                                        metadatas = [
+                                        embeddings = self._encode_inputs(inputs)
+                                        indexed_at = datetime.now().isoformat()
+                                        buf_ids.extend(valid_paths)
+                                        buf_embeddings.extend(embeddings)
+                                        buf_metadatas.extend(
                                             {
-                                                "path": path, "root_id": folder["id"],
+                                                "path": path,
+                                                "root_id": folder["id"],
                                                 "file_hash": file_hash,
-                                                "indexed_at": datetime.now().isoformat(),
+                                                "indexed_at": indexed_at,
                                             }
                                             for path, file_hash in zip(valid_paths, valid_hashes)
-                                        ]
-                                        self.collection.upsert(
-                                            ids=valid_paths, embeddings=embeddings, metadatas=metadatas,
                                         )
-                                        self._changed()
-                                        run["processed"] += len(valid_paths)
+                                        if len(buf_ids) >= upsert_chunk:
+                                            flush_buffer()
                                     except Exception as error:
                                         run["failed"] += len(valid_paths)
                                         tqdm.write(f"Error processing batch: {error}", file=sys.stderr)
-                            finally:
-                                for image in images:
-                                    image.close()
+                                seen += batch_count
                                 progress.set_postfix(
-                                    processed=run["processed"], skipped=run["skipped"],
-                                    failed=run["failed"], refresh=False,
+                                    processed=run["processed"] + len(buf_ids),
+                                    skipped=run["skipped"],
+                                    failed=run["failed"],
+                                    refresh=False,
                                 )
-                                progress.update(len(batch_paths))
-                            self.index_progress["current"] = start + len(batch_paths)
-                            self._set_folder_run(folder["id"], run)
+                                progress.update(batch_count)
+                                self.index_progress["current"] = seen
+                                if (time.monotonic() - last_run_sync) >= 2.0:
+                                    self._set_folder_run(folder["id"], run)
+                                    last_run_sync = time.monotonic()
+                        finally:
+                            flush_buffer(force_sync=True)
                 if folder.get("include_media"):
                     self._index_media_units(root, folder, run, batch_size, resume)
                 run["status"] = "completed_with_errors" if run["failed"] else "completed"
@@ -637,6 +746,153 @@ class LocalImageSearch:
             f"{file_hash}:{self.media_policy.fingerprint}".encode("ascii")
         ).hexdigest()[:16]
 
+    def _target_image_size(self) -> int:
+        """Infer target input resolution from any vision processor."""
+        img_proc = getattr(self.processor, "image_processor", self.processor)
+        candidates: List[int] = []
+        for attr in ("crop_size", "size"):
+            value = getattr(img_proc, attr, None)
+            if isinstance(value, int) and value > 0:
+                candidates.append(value)
+            elif isinstance(value, dict):
+                candidates.extend(
+                    int(v) for v in value.values() if isinstance(v, (int, float)) and v > 0
+                )
+            elif isinstance(value, (tuple, list)):
+                candidates.extend(
+                    int(v) for v in value if isinstance(v, (int, float)) and v > 0
+                )
+        return max(candidates) if candidates else 384
+
+    def _decode_image(
+        self, path: str, draft_size: int
+    ) -> Tuple[Optional[Image.Image], Optional[str], Optional[Exception]]:
+        """Hash and decode one image with quality-preserving JPEG DCT draft scaling."""
+        try:
+            file_hash = self._get_image_hash(path)
+            with Image.open(path) as source:
+                if draft_size > 0 and source.format == "JPEG":
+                    source.draft("RGB", (draft_size, draft_size))
+                image = source.convert("RGB")
+            return image, file_hash, None
+        except Exception as error:
+            return None, None, error
+
+    def _pin_inputs(self, inputs: dict) -> dict:
+        """Pin CPU tensors for async CUDA H2D transfers."""
+        if self.device != "cuda":
+            return inputs
+        torch = _torch()
+        return {
+            key: value.pin_memory()
+            if isinstance(value, torch.Tensor) and value.device.type == "cpu"
+            else value
+            for key, value in inputs.items()
+        }
+
+    def _iter_prepared_batches(self, pending: List[str], batch_size: int):
+        """Decode images across worker threads and prefetch preprocessed tensor batches."""
+        draft_size = self._target_image_size() * 2
+
+        def prepare_chunk(batch_paths: List[str], pool: Optional[ThreadPoolExecutor]):
+            if pool is not None and len(batch_paths) > 1:
+                decoded = list(pool.map(lambda p: self._decode_image(p, draft_size), batch_paths))
+            else:
+                decoded = [self._decode_image(p, draft_size) for p in batch_paths]
+            images: List[Image.Image] = []
+            valid_paths: List[str] = []
+            valid_hashes: List[str] = []
+            errors: List[Tuple[str, Exception]] = []
+            for path, (image, file_hash, error) in zip(batch_paths, decoded):
+                if error is not None or image is None or file_hash is None:
+                    errors.append((path, error or RuntimeError("Decode failed")))
+                else:
+                    images.append(image)
+                    valid_paths.append(path)
+                    valid_hashes.append(file_hash)
+            inputs = None
+            proc_error: Optional[Exception] = None
+            try:
+                if images:
+                    inputs = self.processor(images=images, return_tensors="pt", padding=True)
+                    inputs = self._pin_inputs(inputs)
+            except Exception as error:
+                proc_error = error
+                inputs = None
+            finally:
+                for image in images:
+                    image.close()
+            return len(batch_paths), valid_paths, valid_hashes, inputs, errors, proc_error
+
+        if len(pending) <= batch_size:
+            workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+            if len(pending) > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    yield prepare_chunk(pending, pool)
+            else:
+                yield prepare_chunk(pending, None)
+            return
+
+        workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+        ready: "queue.Queue" = queue.Queue(maxsize=2)
+        stop_event = threading.Event()
+        sentinel = object()
+
+        def enqueue(item) -> bool:
+            while not stop_event.is_set():
+                try:
+                    ready.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def producer() -> None:
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for start in range(0, len(pending), batch_size):
+                        if stop_event.is_set():
+                            break
+                        chunk = pending[start : start + batch_size]
+                        item = prepare_chunk(chunk, pool)
+                        if not enqueue(item):
+                            break
+            finally:
+                while True:
+                    try:
+                        ready.put(sentinel, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if stop_event.is_set():
+                            try:
+                                ready.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        thread = threading.Thread(target=producer, name="fern-prefetch", daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = ready.get()
+                if item is sentinel:
+                    break
+                yield item
+        finally:
+            stop_event.set()
+            while thread.is_alive():
+                try:
+                    ready.get_nowait()
+                except queue.Empty:
+                    thread.join(timeout=0.05)
+
+    def _encode_inputs(self, inputs: dict) -> List[List[float]]:
+        torch = _torch()
+        moved = self._move_inputs(inputs)
+        with torch.inference_mode():
+            outputs = self.model.get_image_features(**moved)
+            features = self._normalize(self._extract_tensor(outputs))
+        return features.cpu().numpy().astype("float32").tolist()
+
     def _encode_images(
         self, images: List[Image.Image], batch_size: int
     ) -> List[List[float]]:
@@ -644,11 +900,7 @@ class LocalImageSearch:
         for start in range(0, len(images), batch_size):
             batch = images[start : start + batch_size]
             inputs = self.processor(images=batch, return_tensors="pt", padding=True)
-            inputs = {key: value.to(self.device) for key, value in inputs.items()}
-            with torch.no_grad():
-                outputs = self.model.get_image_features(**inputs)
-                features = self._normalize(self._extract_tensor(outputs))
-            embeddings.extend(features.cpu().numpy().astype("float32").tolist())
+            embeddings.extend(self._encode_inputs(inputs))
         return embeddings
 
     @staticmethod
@@ -890,9 +1142,10 @@ class LocalImageSearch:
             return []
 
         try:
+            torch = _torch()
             inputs = self.processor(text=[query], return_tensors="pt", padding=True)
-            inputs = {key: value.to(self.device) for key, value in inputs.items()}
-            with torch.no_grad():
+            inputs = self._move_inputs(inputs)
+            with torch.inference_mode():
                 outputs = self.model.get_text_features(**inputs)
                 features = self._normalize(self._extract_tensor(outputs))
                 query_embedding = features.cpu().numpy().astype("float32")
@@ -1057,10 +1310,11 @@ class LocalImageSearch:
             else:
                 img = Image.open(BytesIO(image_data)).convert("RGB")
 
+            torch = _torch()
             inputs = self.processor(images=[img], return_tensors="pt", padding=True)
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            inputs = self._move_inputs(inputs)
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 outputs = self.model.get_image_features(**inputs)
                 img_features = self._extract_tensor(outputs)
                 img_features = self._normalize(img_features)
@@ -1368,22 +1622,6 @@ class LocalImageSearch:
             pass
 
 
-def list_available_models():
-    """Print available models and exit."""
-    print("Available CLIP models:")
-    print()
-    print(f"  {'Model':<60} {'Type':<10}")
-    print("  " + "-" * 70)
-    for model in AVAILABLE_MODELS:
-        model_type = "OpenAI" if model.startswith("openai/") else "LAION"
-        print(f"  {model:<60} {model_type:<10}")
-    print()
-    print("Examples:")
-    print("  fern /path/to/images                    # Index images")
-    print("  fern /path/to/images 'red car'          # Search after indexing")
-    print("  fern /path/to/images sunset --top-k 20  # Search with more results")
-
-
 def main():
     parser = argparse.ArgumentParser(description="Local Image Search with CLIP")
     parser.add_argument(
@@ -1430,16 +1668,15 @@ def main():
         list_available_models()
         return
 
-    print(f"Loading model: {args.model}")
-
-    try:
-        searcher = LocalImageSearch(model_name=args.model, db_path=args.db_path)
-    except Exception as e:
-        print(f"[ERROR] Failed to load model: {e}")
-        sys.exit(1)
-
-    # Show stats
+    # Show stats without loading model weights
     if args.stats:
+        try:
+            searcher = LocalImageSearch(
+                model_name=args.model, db_path=args.db_path, defer_model=True
+            )
+        except Exception as e:
+            print(f"[ERROR] Failed to open database: {e}")
+            sys.exit(1)
         stats = searcher.get_stats()
         print("\nDatabase Stats:")
         print(f"  Collection: {stats['collection_name']}")
@@ -1448,6 +1685,14 @@ def main():
         if stats["last_indexed"]:
             print(f"  Last indexed: {stats['last_indexed']}")
         return
+
+    print(f"Loading model: {args.model}")
+
+    try:
+        searcher = LocalImageSearch(model_name=args.model, db_path=args.db_path)
+    except Exception as e:
+        print(f"[ERROR] Failed to load model: {e}")
+        sys.exit(1)
 
     # Index images
     if args.embed:
