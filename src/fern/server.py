@@ -1415,41 +1415,45 @@ def main():
     model_name = args.model
     locked_scope = None
 
-    print("Starting Fern…", flush=True)
+    from fern import terminal as term
+
     if debug_enabled():
-        print(f"  Retrieval model: {args.model}")
+        term.info(f"Retrieval model: {args.model}")
         if args.reranker:
-            print(f"  Reranker model: {args.reranker}")
-        print(f"  Database: {args.db_path}")
+            term.info(f"Reranker model: {args.reranker}")
+        term.info(f"Database: {args.db_path}")
 
     try:
-        reranker = None
-        if args.reranker:
-            reranker = Qwen3VLReranker(
-                model_name=args.reranker,
-                max_candidates=args.rerank_limit,
-                failure_policy="passthrough",
+        with term.status("Starting Fern…"):
+            reranker = None
+            if args.reranker:
+                reranker = Qwen3VLReranker(
+                    model_name=args.reranker,
+                    max_candidates=args.rerank_limit,
+                    failure_policy="passthrough",
+                )
+            searcher = LocalImageSearch(
+                model_name=args.model,
+                db_path=args.db_path,
+                reranker=reranker,
+                defer_model=True,
             )
-        searcher = LocalImageSearch(
-            model_name=args.model,
-            db_path=args.db_path,
-            reranker=reranker,
-            defer_model=True,
-        )
 
-        if args.folder:
-            locked_scope = resolve_serve_folder(searcher, args.folder)
+            if args.folder:
+                locked_scope = resolve_serve_folder(searcher, args.folder)
 
-        stats = searcher.get_stats()
+            stats = searcher.get_stats()
 
+    except KeyboardInterrupt:
+        term.interrupted("Startup cancelled.")
+        sys.exit(130)
     except Exception as e:
         if debug_enabled():
             raise
-        print(f"Fern could not start: {e}", file=sys.stderr)
+        term.err(f"Fern could not start: {e}")
         sys.exit(1)
 
-    print()
-    print(
+    term.print_startup_summary(
         format_startup_summary(
             host=args.host,
             port=args.port,
@@ -1460,16 +1464,19 @@ def main():
             scope=locked_scope,
         )
     )
-    print()
 
-    uvicorn.run(
-        app,
-        host=args.host,
-        port=args.port,
-        log_level="warning",
-        access_log=False,
-        lifespan="on",
-    )
+    try:
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level="warning",
+            access_log=False,
+            lifespan="on",
+        )
+    except KeyboardInterrupt:
+        term.interrupted("Server stopped.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

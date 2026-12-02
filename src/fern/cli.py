@@ -39,28 +39,31 @@ def _reranker(args):
 
 def cmd_embed(args):
     """Embed/index images from a directory."""
+    import time
     import torch
+    from fern import terminal as term
 
     if not args.folder:
-        print("Error: Folder path required")
-        print("Usage: fern embed <folder> [options]")
+        term.err("Folder path required")
+        term.info("Usage: fern embed <folder> [options]")
         sys.exit(1)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if debug_enabled():
-        print(f"[INFO] Using device: {device}")
+        term.info(f"Using device: {device}")
         if device == "cpu":
-            print("[WARNING] Running on CPU - this will be slow. Consider using a CUDA-enabled PyTorch for GPU acceleration.")
+            term.warn("Running on CPU — consider CUDA-enabled PyTorch for GPU acceleration.")
 
-    print(f"Loading model: {args.model} ({device.upper()})", flush=True)
-
+    t0 = time.monotonic()
     try:
-        searcher = _engine_class()(
-            model_name=args.model, db_path=args.db_path
-        )
+        with term.status(f"Loading model: {args.model} ({device.upper()})"):
+            searcher = _engine_class()(
+                model_name=args.model, db_path=args.db_path
+            )
     except Exception as e:
-        print(f"[ERROR] Failed to load model: {e}")
+        term.err(f"Failed to load model: {e}")
         sys.exit(1)
+    term.ok(f"Loaded {args.model}", f"{device.upper()} · {term.format_duration(time.monotonic() - t0)}")
 
     # Index images with specified batch size
     try:
@@ -71,113 +74,128 @@ def cmd_embed(args):
             include_media=args.media,
         )
     except (ValueError, RuntimeError, OSError) as error:
-        print(f"[ERROR] {error}")
+        term.err(str(error))
         sys.exit(1)
     if not success:
         sys.exit(1)
 
-    print(f"\n✓ Done! Collection: {searcher.collection_name}")
+    term.ok("Done", f"collection {searcher.collection_name}")
 
 
 def cmd_search(args):
     """Search for images using text query."""
+    from fern import terminal as term
+
     if not args.query:
-        print("Error: Search query required")
-        print("Usage: fern search <query> [options]")
+        term.err("Search query required")
+        term.info("Usage: fern search <query> [options]")
         sys.exit(1)
 
     try:
-        searcher = _engine_class()(
-            model_name=args.model,
-            db_path=args.db_path,
-            reranker=_reranker(args),
-            defer_model=True,
-        )
+        with term.status("Opening library..."):
+            searcher = _engine_class()(
+                model_name=args.model,
+                db_path=args.db_path,
+                reranker=_reranker(args),
+                defer_model=True,
+            )
     except Exception as e:
-        print(f"[ERROR] Failed to open database: {e}")
+        term.err(f"Failed to open database: {e}")
         sys.exit(1)
 
     # Check if we have any images before loading model weights
     stats = searcher.get_stats()
     if stats["total_images"] == 0:
-        print(f"No images indexed for model: {args.model}")
-        print(f"Run: fern embed <folder> --model {args.model}")
+        term.warn(f"No images indexed for model: {args.model}")
+        term.info(f"Run: fern embed <folder> --model {args.model}")
         sys.exit(1)
-
-    if debug_enabled():
-        print(f"Loading model: {args.model}")
 
     try:
         if hasattr(searcher, "ensure_model"):
-            searcher.ensure_model()
+            with term.status(f"Loading model: {args.model}"):
+                searcher.ensure_model()
     except Exception as e:
-        print(f"[ERROR] Failed to load model: {e}")
+        term.err(f"Failed to load model: {e}")
         sys.exit(1)
 
     # Search
     query = " ".join(args.query) if isinstance(args.query, list) else args.query
-    print(f"\nSearching for: {query}")
-    print(f"Collection: {stats['collection_name']} ({stats['total_images']} images)\n")
 
     try:
         scope = {"root_id": args.root_id} if args.root_id else {}
-        results = searcher.search(query, args.top_k, **scope)
-        searcher.display_results(results)
+        with term.status(f'Searching "{query}"...'):
+            results = searcher.search(query, args.top_k, **scope)
+        term.print_search_results(
+            query,
+            str(stats.get("collection_name", "—")),
+            int(stats.get("total_images", 0)),
+            results,
+        )
     except Exception as e:
-        print(f"[ERROR] Search failed: {e}")
+        term.err(f"Search failed: {e}")
         sys.exit(1)
 
 
 def cmd_stats(args):
     """Show database statistics without loading model weights."""
+    from fern import terminal as term
+
     try:
-        searcher = _engine_class()(
-            model_name=args.model, db_path=args.db_path, defer_model=True
-        )
+        with term.status("Reading library stats..."):
+            searcher = _engine_class()(
+                model_name=args.model, db_path=args.db_path, defer_model=True
+            )
+            stats = searcher.get_stats()
     except Exception as e:
-        print(f"[ERROR] Failed to open database: {e}")
+        term.err(f"Failed to open database: {e}")
         sys.exit(1)
 
-    stats = searcher.get_stats()
-    print("\nDatabase Stats:")
-    print(f"  Collection: {stats['collection_name']}")
-    print(f"  Model: {stats['model_name']}")
-    print(f"  Total images: {stats['total_images']}")
-    if stats["last_indexed"]:
-        print(f"  Last indexed: {stats['last_indexed']}")
+    term.heading("fern", "stats")
+    rows = [
+        ("Collection", str(stats["collection_name"])),
+        ("Model", str(stats["model_name"])),
+        ("Total images", f"{int(stats['total_images']):,}"),
+    ]
+    if stats.get("last_indexed"):
+        rows.append(("Last indexed", str(stats["last_indexed"])))
+    term.kv(rows)
 
 
 def cmd_folders(args):
     """Manage saved recursive roots in the selected model's library."""
+    import time
+    from fern import terminal as term
+
     action = args.folder_action or "list"
     try:
         if action == "list":
-            print(f"Database: {args.db_path}", flush=True)
-            print(f"Model: {args.model}", flush=True)
-            print("Loading saved folders...", flush=True)
-        if action in {"refresh", "rebuild"}:
-            print(f"Loading model: {args.model}", flush=True)
-        searcher = _engine_class()(
-            model_name=args.model,
-            db_path=args.db_path,
-            defer_model=action in {"list", "remove"},
-        )
-        if action == "list":
-            folders = searcher.list_folders()
-            if not folders:
-                print("No folders registered. Run: fern embed <folder>")
-            for folder in folders:
-                last_run = folder.get("last_run") or {}
-                state = last_run.get("status", "not indexed")
-                if folder.get("available") is False:
-                    state += " (unavailable)"
-                print(f"{folder['id']}  {folder['count']:,} assets  {state}")
-                print(f"  {folder['path']}")
+            with term.status("Loading saved folders..."):
+                searcher = _engine_class()(
+                    model_name=args.model,
+                    db_path=args.db_path,
+                    defer_model=True,
+                )
+                folders = searcher.list_folders()
+            term.print_folders(args.db_path, args.model, folders)
             return
         if action == "remove":
-            searcher.remove_folder(args.root_id)
-            print("Folder removed from the index. Source files were kept.")
+            with term.status("Removing folder from index..."):
+                searcher = _engine_class()(
+                    model_name=args.model,
+                    db_path=args.db_path,
+                    defer_model=True,
+                )
+                searcher.remove_folder(args.root_id)
+            term.ok("Folder removed from the index", "source files kept")
             return
+        t0 = time.monotonic()
+        with term.status(f"Loading model: {args.model}"):
+            searcher = _engine_class()(
+                model_name=args.model,
+                db_path=args.db_path,
+                defer_model=False,
+            )
+        term.ok(f"Loaded {args.model}", term.format_duration(time.monotonic() - t0))
         folder = searcher.get_folder(args.root_id)
         success = searcher.index_images(
             folder["path"],
@@ -187,7 +205,7 @@ def cmd_folders(args):
         if not success:
             sys.exit(1)
     except (ValueError, RuntimeError, OSError) as error:
-        print(f"[ERROR] {error}")
+        term.err(str(error))
         sys.exit(1)
 
 
@@ -410,7 +428,14 @@ Examples:
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))
     
-    args.func(args)
+    try:
+        args.func(args)
+    except KeyboardInterrupt as exc:
+        if not getattr(exc, "_fern_reported", False):
+            from fern import terminal as term
+
+            term.interrupted("Server stopped." if args.command == "serve" else "Interrupted.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

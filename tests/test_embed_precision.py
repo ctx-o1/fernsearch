@@ -101,3 +101,44 @@ def test_decode_and_prefetch_batches_preserve_order_and_handle_errors(tmp_path):
 
     assert seen_valid == [p for p in paths if p != str(bad)]
     assert seen_errors == [str(bad)]
+
+
+def test_scan_folder_files_matches_extensions_and_computes_identical_hashes(tmp_path):
+    root = tmp_path / "gallery"
+    nested = root / "sub" / "deep"
+    nested.mkdir(parents=True)
+    img1 = root / "One.JPG"
+    img2 = nested / "two.png"
+    other = root / "notes.txt"
+    Image.new("RGB", (8, 8), "red").save(img1)
+    Image.new("RGB", (8, 8), "blue").save(img2)
+    other.write_text("ignore", encoding="utf-8")
+
+    scanned = LocalImageSearch._scan_folder_files(root, {".jpg", ".png"})
+    paths = [path for path, _ in scanned]
+    assert paths == sorted([str(img1.resolve()), str(img2.resolve())])
+
+    instance = LocalImageSearch.__new__(LocalImageSearch)
+    for path, st in scanned:
+        assert st is not None
+        assert LocalImageSearch._hash_from_stat(path, st) == instance._get_image_hash(path)
+
+
+def test_decode_palette_transparency_png_without_pil_warning(tmp_path):
+    import warnings
+
+    palette_png = tmp_path / "icon.png"
+    img = Image.new("P", (16, 16))
+    img.putpalette([0, 0, 0, 255, 0, 0] + [0, 0, 0] * 254)
+    img.save(palette_png, format="PNG", transparency=b"\x00\xff")
+
+    instance = LocalImageSearch.__new__(LocalImageSearch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        decoded, file_hash, error = instance._decode_image(str(palette_png), draft_size=448)
+
+    assert error is None
+    assert file_hash
+    assert decoded is not None and decoded.mode == "RGB"
+    decoded.close()
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]

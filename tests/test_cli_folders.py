@@ -176,3 +176,19 @@ def test_serve_rejects_positional_and_flag_folder_together(monkeypatch, capsys):
         cli.main()
     assert exc.value.code == 2
     assert "not both" in capsys.readouterr().err.lower()
+
+
+def test_cli_handles_keyboard_interrupt_gracefully(monkeypatch, cli_calls, capsys):
+    cli, _, _ = cli_calls
+    base = cli.LocalImageSearch
+
+    class InterruptedEngine(base):
+        def get_stats(self):
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "LocalImageSearch", InterruptedEngine)
+    monkeypatch.setattr(sys, "argv", ["fern", "stats"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 130
+    assert "Interrupted" in capsys.readouterr().err

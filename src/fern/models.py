@@ -16,15 +16,6 @@ DEFAULT_MODEL = "laion/CLIP-ViT-L-14-laion2B-s32B-b82K"
 
 def list_available_models() -> None:
     """Print available models and exit."""
-    print("Available CLIP models:")
-    print()
-    print(f"  {'Model':<60} {'Type':<10}")
-    print("  " + "-" * 70)
-    for model in AVAILABLE_MODELS:
-        model_type = "OpenAI" if model.startswith("openai/") else "LAION"
-        print(f"  {model:<60} {model_type:<10}")
-    print()
-    print("Examples:")
-    print("  fern embed /path/to/images              # Index images")
-    print("  fern search 'red car'                   # Search after indexing")
-    print("  fern search sunset --top-k 20           # Search with more results")
+    from fern.terminal import print_models
+
+    print_models(AVAILABLE_MODELS, DEFAULT_MODEL)

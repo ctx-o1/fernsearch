@@ -164,6 +164,42 @@ def test_file_changed_during_inference_is_processed_on_next_refresh(engine, tmp_
     assert engine.model.image_count == 2
 
 
+def test_keyboard_interrupt_flushes_progress_marks_interrupted_and_resumes(engine, tmp_path, capsys):
+    root = tmp_path / "photos"
+    write_image(root / "a.jpg", "red")
+    write_image(root / "b.jpg", "green")
+    write_image(root / "c.jpg", "blue")
+    encode = engine.model.get_image_features
+    calls = 0
+
+    def interrupt_on_second(pixels):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt()
+        return encode(pixels)
+
+    engine.model.get_image_features = interrupt_on_second
+    with pytest.raises(KeyboardInterrupt):
+        engine.index_images(root, batch_size=1)
+
+    folder = folder_for(engine, root)
+    assert folder["count"] == 1
+    assert folder["last_run"]["status"] == "interrupted"
+    assert folder["last_run"]["processed"] == 1
+    assert engine.is_indexing is False
+    assert "interrupted" in capsys.readouterr().err.lower()
+
+    # Resuming cleanly completes only the remaining 2 images.
+    engine.model.get_image_features = encode
+    assert engine.index_images(root, batch_size=1)
+    folder = folder_for(engine, root)
+    assert folder["count"] == 3
+    assert folder["last_run"]["status"] == "completed"
+    assert folder["last_run"]["skipped"] == 1
+    assert folder["last_run"]["processed"] == 2
+
+
 def test_root_search_rebuild_and_remove_preserve_other_folders_and_files(engine, tmp_path):
     red = tmp_path / "red"
     blue = tmp_path / "blue"

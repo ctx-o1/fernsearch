@@ -519,14 +519,95 @@ class LocalImageSearch:
         """Convert default squared-L2 distance for unit vectors to cosine."""
         return max(0.0, min(1.0, 1.0 - float(distance) / 2.0))
 
+    @staticmethod
+    def _hash_from_stat(image_path: str, stat: os.stat_result) -> str:
+        content = f"{image_path}:{stat.st_size}:{stat.st_mtime}"
+        return hashlib.md5(content.encode()).hexdigest()
+
     def _get_image_hash(self, image_path: str) -> str:
         """Generate a hash for an image file to detect changes."""
         try:
-            stat = os.stat(image_path)
-            content = f"{image_path}:{stat.st_size}:{stat.st_mtime}"
-            return hashlib.md5(content.encode()).hexdigest()
+            return self._hash_from_stat(image_path, os.stat(image_path))
         except OSError:
             return hashlib.md5(image_path.encode()).hexdigest()
+
+    @staticmethod
+    def _scan_folder_files(
+        root: Path,
+        suffixes: set[str],
+        advance=None,
+    ) -> List[Tuple[str, Optional[os.stat_result]]]:
+        """Recursively list matching files inside root using low-syscall os.scandir.
+
+        Non-symlink files under an already-canonical root skip redundant resolve()
+        and stat() syscalls (major speedup on Windows NTFS), while symlinks and
+        junctions are still strictly resolved and checked for containment.
+        """
+        root_resolved = canonical_path(root)
+        root_str = str(root_resolved)
+        root_norm = os.path.normcase(root_str)
+        visited_dirs = {root_norm}
+        stack = [root_str]
+        found: Dict[str, Optional[os.stat_result]] = {}
+
+        while stack:
+            current_dir = stack.pop()
+            try:
+                it = os.scandir(current_dir)
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    if advance is not None:
+                        advance(1)
+                    try:
+                        is_link = entry.is_symlink() or (
+                            hasattr(entry, "is_junction") and entry.is_junction()
+                        )
+                    except OSError:
+                        continue
+                    if is_link:
+                        try:
+                            resolved = canonical_path(entry.path)
+                            resolved_str = str(resolved)
+                            resolved_norm = os.path.normcase(resolved_str)
+                            if os.path.commonpath([resolved_norm, root_norm]) != root_norm:
+                                continue
+                            if resolved.is_dir():
+                                if resolved_norm not in visited_dirs:
+                                    visited_dirs.add(resolved_norm)
+                                    stack.append(resolved_str)
+                            elif resolved.is_file():
+                                _, link_ext = os.path.splitext(entry.name)
+                                _, target_ext = os.path.splitext(resolved_str)
+                                if link_ext.lower() in suffixes or target_ext.lower() in suffixes:
+                                    found.setdefault(resolved_str, None)
+                        except (OSError, ValueError, RuntimeError):
+                            continue
+                        continue
+
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            dir_norm = os.path.normcase(entry.path)
+                            if dir_norm not in visited_dirs:
+                                visited_dirs.add(dir_norm)
+                                stack.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+
+                    _, ext = os.path.splitext(entry.name)
+                    if ext.lower() not in suffixes:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        st = None
+                    found[entry.path] = st
+
+        return sorted(found.items(), key=lambda item: item[0])
 
     def get_image_version(self, image_path: str) -> str:
         """Return the lightweight version token used by caches and indexing."""
@@ -582,10 +663,11 @@ class LocalImageSearch:
         """Refresh one registered folder; force refresh never clears other roots."""
         if batch_size < 1:
             raise ValueError("Batch size must be at least 1")
+        from fern import terminal as term
+
         with self._mutation(_lease):
             # Preflight errors propagate before marking a run or writing vectors.
             root = canonical_path(image_dir)
-            print(f"Scanning {root}...", flush=True)
             folder = self._register_folder(root, include_media)
             root = Path(folder["path"])
             # Owning the only writer proves any older running summary was abandoned.
@@ -605,35 +687,37 @@ class LocalImageSearch:
             self._set_folder_run(folder["id"], run)
             self.is_indexing = True
             self.index_progress = {"current": 0, "total": 0, "status": "scanning"}
+            elapsed = 0.0
             try:
                 suffixes = {extension.lower() for extension in extensions}
-                with tqdm(
-                    root.rglob("*"), desc="Scanning", unit="path", dynamic_ncols=True
-                ) as scanning:
-                    paths = sorted({
-                        str(path.resolve()) for path in scanning
-                        if path.is_file() and path.suffix.lower() in suffixes
-                        and path_in_folder(path, root)
-                    })
+                with term.scan_progress(root) as advance_scan:
+                    scanned_entries = self._scan_folder_files(
+                        root, suffixes, advance=advance_scan
+                    )
+                paths = [path for path, _ in scanned_entries]
                 indexed = self._get_indexed_images() if resume else {}
                 pending = []
-                for path in paths:
+                for path, entry_stat in scanned_entries:
                     existing_hash = indexed.get(path)
-                    if existing_hash is not None and existing_hash == self._get_image_hash(path):
-                        run["skipped"] += 1
-                    else:
-                        pending.append(path)
+                    if existing_hash is not None:
+                        current_hash = (
+                            self._hash_from_stat(path, entry_stat)
+                            if entry_stat is not None
+                            else self._get_image_hash(path)
+                        )
+                        if existing_hash == current_hash:
+                            run["skipped"] += 1
+                            continue
+                    pending.append(path)
                 self.index_progress = {"current": 0, "total": len(pending), "status": "indexing"}
                 self._set_folder_run(folder["id"], run)
-                print(
-                    f"Found {len(paths)} images "
-                    f"({run['skipped']} unchanged, {len(pending)} to index)",
-                    flush=True,
+                term.ok(
+                    f"Found {len(paths):,} images ({run['skipped']:,} unchanged, {len(pending):,} to index)"
                 )
                 if not paths:
-                    print("No still images found.", flush=True)
+                    term.info("No still images found.")
                 elif not pending:
-                    print("All still images already indexed.", flush=True)
+                    term.info("All still images already indexed.")
                 if pending:
                     upsert_chunk = max(batch_size, 128)
                     buf_ids: List[str] = []
@@ -641,7 +725,7 @@ class LocalImageSearch:
                     buf_metadatas: List[dict] = []
                     last_run_sync = time.monotonic()
 
-                    def flush_buffer(force_sync: bool = False) -> None:
+                    def flush_buffer(progress_ui, force_sync: bool = False) -> None:
                         nonlocal last_run_sync
                         if buf_ids:
                             try:
@@ -654,7 +738,7 @@ class LocalImageSearch:
                                 run["processed"] += len(buf_ids)
                             except Exception as error:
                                 run["failed"] += len(buf_ids)
-                                tqdm.write(f"Error processing batch: {error}", file=sys.stderr)
+                                progress_ui.log_error(f"Error processing batch: {error}")
                             finally:
                                 buf_ids.clear()
                                 buf_embeddings.clear()
@@ -665,18 +749,15 @@ class LocalImageSearch:
                             last_run_sync = now
 
                     seen = 0
-                    with tqdm(
-                        total=len(pending), desc="Indexing", unit="image",
-                        dynamic_ncols=True,
-                    ) as progress:
+                    with term.indexing_progress(len(pending), desc="Indexing") as progress:
                         try:
                             for batch_count, valid_paths, valid_hashes, inputs, errors, proc_error in self._iter_prepared_batches(pending, batch_size):
                                 for bad_path, error in errors:
                                     run["failed"] += 1
-                                    tqdm.write(f"Cannot load {bad_path}: {error}", file=sys.stderr)
+                                    progress.log_error(f"Cannot load {bad_path}: {error}")
                                 if proc_error is not None:
                                     run["failed"] += len(valid_paths)
-                                    tqdm.write(f"Error processing batch: {proc_error}", file=sys.stderr)
+                                    progress.log_error(f"Error processing batch: {proc_error}")
                                 elif inputs is not None and valid_paths:
                                     try:
                                         embeddings = self._encode_inputs(inputs)
@@ -693,24 +774,19 @@ class LocalImageSearch:
                                             for path, file_hash in zip(valid_paths, valid_hashes)
                                         )
                                         if len(buf_ids) >= upsert_chunk:
-                                            flush_buffer()
+                                            flush_buffer(progress)
                                     except Exception as error:
                                         run["failed"] += len(valid_paths)
-                                        tqdm.write(f"Error processing batch: {error}", file=sys.stderr)
+                                        progress.log_error(f"Error processing batch: {error}")
                                 seen += batch_count
-                                progress.set_postfix(
-                                    processed=run["processed"] + len(buf_ids),
-                                    skipped=run["skipped"],
-                                    failed=run["failed"],
-                                    refresh=False,
-                                )
-                                progress.update(batch_count)
+                                progress.advance(batch_count, failed=run["failed"])
                                 self.index_progress["current"] = seen
                                 if (time.monotonic() - last_run_sync) >= 2.0:
                                     self._set_folder_run(folder["id"], run)
                                     last_run_sync = time.monotonic()
                         finally:
-                            flush_buffer(force_sync=True)
+                            flush_buffer(progress, force_sync=True)
+                            elapsed = progress.elapsed
                 if folder.get("include_media"):
                     self._index_media_units(root, folder, run, batch_size, resume)
                 run["status"] = "completed_with_errors" if run["failed"] else "completed"
@@ -721,17 +797,39 @@ class LocalImageSearch:
                     "total_images": self.collection.count(),
                 })
                 self.index_progress["status"] = run["status"]
-                print(
+                rate = (
+                    f" ({run['processed'] / elapsed:,.1f} img/s)"
+                    if run["processed"] and elapsed > 0
+                    else ""
+                )
+                detail = f"{term.format_duration(elapsed)}{rate}" if elapsed > 0 else ""
+                term.ok(
                     f"Indexing complete: {run['processed']} processed, "
                     f"{run['skipped']} skipped, {run['failed']} failed.",
-                    flush=True,
+                    detail,
                 )
                 return run["failed"] == 0
+            except KeyboardInterrupt as exc:
+                run["status"] = "interrupted"
+                run["finished_at"] = datetime.now().isoformat()
+                try:
+                    self._set_folder_run(folder["id"], run)
+                    self._modify_metadata({
+                        "last_indexed": run["finished_at"],
+                        "total_images": self.collection.count(),
+                    })
+                except Exception:
+                    pass
+                self.index_progress["status"] = "interrupted"
+                saved = f"{run['processed']:,} processed saved · run again to resume"
+                term.interrupted(f"Indexing interrupted · {saved}")
+                exc._fern_reported = True
+                raise
             except Exception as error:
                 run.update(status="failed", error=str(error), finished_at=datetime.now().isoformat())
                 self._set_folder_run(folder["id"], run)
                 self.index_progress["status"] = "failed"
-                print(f"Indexing error: {error}", flush=True)
+                term.err(f"Indexing error: {error}")
                 return False
             finally:
                 self.is_indexing = False
@@ -764,6 +862,19 @@ class LocalImageSearch:
                 )
         return max(candidates) if candidates else 384
 
+    @staticmethod
+    def _to_rgb(image: Image.Image, *, detach: bool = False) -> Image.Image:
+        """Convert any PIL image to RGB cleanly without palette-transparency warnings."""
+        if image.mode == "P" and "transparency" in image.info:
+            rgba = image.convert("RGBA")
+            try:
+                return rgba.convert("RGB")
+            finally:
+                rgba.close()
+        if image.mode != "RGB":
+            return image.convert("RGB")
+        return image.copy() if detach else image
+
     def _decode_image(
         self, path: str, draft_size: int
     ) -> Tuple[Optional[Image.Image], Optional[str], Optional[Exception]]:
@@ -773,7 +884,7 @@ class LocalImageSearch:
             with Image.open(path) as source:
                 if draft_size > 0 and source.format == "JPEG":
                     source.draft("RGB", (draft_size, draft_size))
-                image = source.convert("RGB")
+                image = self._to_rgb(source, detach=True)
             return image, file_hash, None
         except Exception as error:
             return None, None, error
@@ -873,13 +984,17 @@ class LocalImageSearch:
         thread.start()
         try:
             while True:
-                item = ready.get()
+                try:
+                    item = ready.get(timeout=0.1)
+                except queue.Empty:
+                    continue
                 if item is sentinel:
                     break
                 yield item
         finally:
             stop_event.set()
-            while thread.is_alive():
+            deadline = time.monotonic() + 1.0
+            while thread.is_alive() and time.monotonic() < deadline:
                 try:
                     ready.get_nowait()
                 except queue.Empty:
@@ -945,12 +1060,7 @@ class LocalImageSearch:
             ".avi",
             ".wmv",
         }
-        paths = sorted(
-            str(path.resolve())
-            for path in media_dir.rglob("*")
-            if path.is_file() and path.suffix.lower() in extensions
-            and path_in_folder(path, media_dir)
-        )
+        paths = [path for path, _ in self._scan_folder_files(media_dir, extensions)]
         if not paths:
             return
 
@@ -1306,9 +1416,11 @@ class LocalImageSearch:
         # Load and encode image
         try:
             if image_path:
-                img = Image.open(image_path).convert("RGB")
+                with Image.open(image_path) as source:
+                    img = self._to_rgb(source, detach=True)
             else:
-                img = Image.open(BytesIO(image_data)).convert("RGB")
+                with Image.open(BytesIO(image_data)) as source:
+                    img = self._to_rgb(source, detach=True)
 
             torch = _torch()
             inputs = self.processor(images=[img], return_tensors="pt", padding=True)
@@ -1545,8 +1657,7 @@ class LocalImageSearch:
         """Convert image to base64 for web display."""
         try:
             with Image.open(image_path) as img:
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
+                img = self._to_rgb(img)
                 img.thumbnail((max_size, max_size))
                 buffer = BytesIO()
                 img.save(buffer, format="JPEG", quality=quality, optimize=True)
@@ -1576,8 +1687,7 @@ class LocalImageSearch:
             cache_dir.mkdir(parents=True, exist_ok=True)
             with Image.open(image_path) as source:
                 image = ImageOps.exif_transpose(source)
-                if image.mode != "RGB":
-                    image = image.convert("RGB")
+                image = self._to_rgb(image)
                 image.thumbnail((max_size, max_size))
                 image.save(temp_path, format="JPEG", quality=quality)
             os.replace(temp_path, cache_path)
@@ -1695,34 +1805,41 @@ def main():
         sys.exit(1)
 
     # Index images
-    if args.embed:
-        success = searcher.index_images(args.embed, resume=not args.reindex)
-        if not success:
+    try:
+        if args.embed:
+            success = searcher.index_images(args.embed, resume=not args.reindex)
+            if not success:
+                sys.exit(1)
+
+        # Check if we have any images
+        if searcher.get_stats()["total_images"] == 0:
+            print("No images indexed. Specify a folder to embed: fern <folder>")
             sys.exit(1)
 
-    # Check if we have any images
-    if searcher.get_stats()["total_images"] == 0:
-        print("No images indexed. Specify a folder to embed: fern <folder>")
-        sys.exit(1)
-
-    # Search
-    if args.search:
-        results = searcher.search(args.search, args.top_k)
-        searcher.display_results(results)
-    else:
-        print("\nInteractive mode. Type queries (or 'quit' to exit):")
-        while True:
-            try:
-                query = input("\nQuery: ").strip()
-                if query.lower() in ["quit", "exit", "q"]:
+        # Search
+        if args.search:
+            results = searcher.search(args.search, args.top_k)
+            searcher.display_results(results)
+        else:
+            print("\nInteractive mode. Type queries (or 'quit' to exit):")
+            while True:
+                try:
+                    query = input("\nQuery: ").strip()
+                    if query.lower() in ["quit", "exit", "q"]:
+                        break
+                    if query:
+                        results = searcher.search(query, args.top_k)
+                        searcher.display_results(results)
+                except KeyboardInterrupt:
                     break
-                if query:
-                    results = searcher.search(query, args.top_k)
-                    searcher.display_results(results)
-            except KeyboardInterrupt:
-                break
-            except Exception as e:
-                print(f"Error: {e}")
+                except Exception as e:
+                    print(f"Error: {e}")
+    except KeyboardInterrupt as exc:
+        if not getattr(exc, "_fern_reported", False):
+            from fern import terminal as term
+
+            term.interrupted("Interrupted.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
