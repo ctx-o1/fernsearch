@@ -105,3 +105,38 @@ test("startup loads gallery without awaiting status and polls model plus indexin
   ctx.poll();
   assert.equal(calls.length, 4);
 });
+
+test("model loading toggles body classes and triggers ready focus-lock flash once ready", async () => {
+  const ctx = harness();
+  const classes = new Set(["model-loading"]);
+  let flashCleared = false;
+  ctx.document = {
+    body: {
+      offsetWidth: 0,
+      classList: {
+        contains: name => classes.has(name),
+        add: name => classes.add(name),
+        remove: name => classes.delete(name),
+        toggle: (name, force) => (force ? classes.add(name) : classes.delete(name)),
+      },
+    },
+  };
+  ctx.setTimeout = fn => { ctx.clearFlash = () => { fn(); flashCleared = true; }; return 1; };
+  ctx.clearTimeout = () => {};
+
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ loaded: 12, model_ready: false }) });
+  await ctx.getStatus();
+  assert.equal(classes.has("model-loading"), true);
+  assert.equal(classes.has("model-ready-flash"), false);
+  assert.equal(ctx.el.modelStatus.hidden, false);
+
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ loaded: 12, model_ready: true }) });
+  await ctx.getStatus();
+  assert.equal(classes.has("model-loading"), false);
+  assert.equal(classes.has("model-ready-flash"), true);
+  assert.equal(ctx.el.modelStatus.hidden, true);
+
+  ctx.clearFlash();
+  assert.equal(flashCleared, true);
+  assert.equal(classes.has("model-ready-flash"), false);
+});
