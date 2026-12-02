@@ -204,3 +204,99 @@ test("atlas halo mode assigns exploded wing slots around the central 3D galaxy",
     assert.ok(dist > dialR, `card ${card.node.index} overlapped dial (${dist} <= ${dialR})`);
   }
 });
+
+test("lightbox side rail supports atlas jump, info toggle, similar search, and two-step delete", async () => {
+  assert.doesNotMatch(html, /id="lbZoomBtn"|id="lightboxSelect"/);
+  assert.match(html, /class="lightbox-nav"[\s\S]*id="prevBtn"[\s\S]*id="lightboxCount"[\s\S]*id="nextBtn"/);
+  assert.match(html, /\.lightbox-stage\{[^}]*grid-template-rows:minmax\(0,1fr\)/);
+  assert.match(html, /\.lightbox-stage img,\.lightbox-stage video\{[^}]*max-height:calc\(100dvh - 144px\)/);
+
+  const mk = () => ({
+    hidden: false, disabled: false, textContent: "", dataset: {}, style: {}, attrs: {},
+    classes: new Set(),
+    setAttribute(k, v) { this.attrs[k] = v; },
+    classList: {
+      add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+      toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
+    },
+  });
+  const wrap = () => { const n = mk(); n.classList._s = n.classes; return n; };
+  const lbUI = {
+    info: wrap(), dims: wrap(), caption: wrap(), similar: wrap(), atlas: wrap(),
+    copyImg: wrap(), copyPath: wrap(), raw: wrap(), infoBtn: wrap(), del: wrap(), delTip: wrap(),
+  };
+  const el = {
+    lightbox: Object.assign(wrap(), { showModal() {}, close() {} }),
+    lightboxImg: wrap(), video: Object.assign(wrap(), { pause() {}, removeAttribute() {} }),
+    count: wrap(), path: wrap(), score: wrap(), prev: wrap(), next: wrap(),
+  };
+  const searched = [];
+  let atlasToggled = 0;
+  let fieldDrawn = 0;
+  let deletedReq = null;
+  const field = {
+    byPath: new Map([["/p/a.jpg", { index: 3, x: 0.2, y: -0.1, z: 0.4 }]]),
+    pinned: -1, hover: -1,
+  };
+  const ctx = vm.createContext({
+    state: {
+      mode: "home", atlasActive: false, atlasMode: "halo",
+      modelReady: true, loaded: 2, atlasToken: 0,
+      items: [{ path: "/p/a.jpg" }, { path: "/p/b.jpg" }],
+      homeItems: [{ path: "/p/a.jpg" }, { path: "/p/b.jpg" }],
+      homeAtlasItems: [], atlasMap: new Map([["/p/a.jpg", {}]]),
+      selected: new Set(), lightboxItems: [], lightboxIndex: 0,
+    },
+    el, lbUI, lbState: { info: false, deleteTimer: 0, copyTimer: 0, pathTimer: 0 }, field,
+    document: { body: wrap(), documentElement: wrap() },
+    setTimeout: () => 1, clearTimeout: () => {},
+    toast() {}, configure() {}, renderInitial() {}, updateStatusUI() {},
+    requestFieldDraw() { fieldDrawn++; },
+    toggleAtlas: async () => { atlasToggled++; ctx.state.atlasActive = true; },
+    requireModel: () => true,
+    searchImage: opts => searched.push(opts),
+    fetch: async (url, opts) => {
+      deletedReq = { url, body: JSON.parse(opts.body) };
+      return { ok: true, json: async () => ({ deleted: 1, failed: [] }) };
+    },
+  });
+  vm.runInContext(
+    [
+      "basename", "source", "toggleLightboxInfo", "disarmLightboxDelete",
+      "lightboxSimilar", "lightboxShowInAtlas", "lightboxDelete",
+      "openLightbox", "closeLightbox", "updateLightbox",
+    ].map(scriptFunction).join("\n"),
+    ctx
+  );
+
+  ctx.openLightbox(0, [
+    { path: "/p/a.jpg", width: 1200, height: 800, score: 0.91 },
+    { path: "/p/b.jpg", width: 800, height: 600 },
+  ]);
+  assert.equal(lbUI.dims.textContent, "1200 × 800");
+  assert.match(lbUI.caption.textContent, /a\.jpg.*1200 × 800.*91%/);
+
+  ctx.toggleLightboxInfo();
+  assert.equal(lbUI.info.hidden, false);
+  assert.equal(lbUI.infoBtn.attrs["aria-pressed"], "true");
+
+  await ctx.lightboxShowInAtlas();
+  assert.equal(atlasToggled, 1);
+  assert.equal(field.pinned, 3);
+  assert.equal(fieldDrawn, 1);
+
+  ctx.openLightbox(0, [{ path: "/p/a.jpg" }, { path: "/p/b.jpg" }]);
+  ctx.lightboxSimilar();
+  assert.equal(searched.length, 1);
+  assert.equal(searched[0].path, "/p/a.jpg");
+
+  // Reopen and verify two-step delete arming before disk removal.
+  ctx.openLightbox(0, [{ path: "/p/a.jpg" }, { path: "/p/b.jpg" }]);
+  await ctx.lightboxDelete();
+  assert.equal(deletedReq, null);
+  assert.equal(lbUI.del.dataset.armed, "true");
+  await ctx.lightboxDelete();
+  assert.deepEqual(deletedReq, { url: "/delete", body: { paths: ["/p/a.jpg"] } });
+  assert.equal(ctx.state.lightboxItems.length, 1);
+  assert.equal(ctx.state.lightboxItems[0].path, "/p/b.jpg");
+});
