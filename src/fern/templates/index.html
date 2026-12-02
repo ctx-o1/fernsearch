@@ -22,15 +22,17 @@
     }
     [data-theme="dark"] {
       color-scheme:dark;
-      --paper:#211e1a; --soft:#2b2722; --ink:#eee8dc; --muted:#afa79b;
-      --faint:#968e81; --line:rgba(238,232,220,.14); --line2:rgba(238,232,220,.3);
-      --surface:rgba(39,35,30,.9); --solid:#2b2722; --danger:#e38c78;
-      --good:#9fbe91; --focus:#d0aa72; --shadow:0 22px 70px rgba(12,8,4,.52);
-      --atlas-bg:#211e1a; --atlas-grid:rgba(238,232,220,.03);
-      --atlas-dot:rgba(181,204,170,.58); --atlas-hover:#eee8dc;
+      --paper:#0b0b0c; --soft:#141416; --ink:#eceae4; --muted:#8a8882;
+      --faint:#5c5b57; --line:rgba(236,234,228,.11); --line2:rgba(236,234,228,.24);
+      --surface:rgba(16,16,18,.88); --solid:#111113; --danger:#e2786a;
+      --good:#8ab893; --focus:#c8b282; --shadow:0 26px 78px rgba(0,0,0,.78);
+      --atlas-bg:#0b0b0c; --atlas-grid:rgba(236,234,228,.035);
+      --atlas-dot:rgba(176,198,178,.62); --atlas-hover:#eceae4;
       --cluster-0:#df8c76; --cluster-1:#87abd3; --cluster-2:#91b799; --cluster-3:#d6a65a; --cluster-4:#b39bc6;
       --cluster-5:#7eb7b5; --cluster-6:#cf8cab; --cluster-7:#a9b879; --cluster-8:#bb9074; --cluster-9:#9daab5;
     }
+    [data-theme="dark"] .scrim{background:rgba(0,0,0,.52)}
+    [data-theme="dark"] dialog::backdrop{background:rgba(4,4,5,.64)}
     *{box-sizing:border-box}
     [hidden]{display:none!important}
     html{background:var(--paper);scroll-behavior:smooth}
